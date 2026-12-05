@@ -50,6 +50,50 @@ bot = load_bot()
 
 
 class RiverTests(unittest.TestCase):
+    def test_value_shove_covers_only_effective_stack_and_tracks_response(self):
+        state = types.SimpleNamespace(
+            street="river", can_check=True, can_raise=True, current_bet=0, pot=1000, to_call=0, my_stack=4000, variant="nlhe",
+            hole=["As", "Ks"], board=["Qs", "Js", "Ts", "2d", "3h"],
+            players=[{"team_id": "hero", "stack": 4000, "committed": 500},
+                     {"team_id": "villain", "stack": 1000}],
+            me=0, button=0, min_raise_to=100, max_raise_to=4000, big_blind=100,
+            history=[{"street": "river", "action": "check", "seat": 1}],
+            parameters={"bot_logging": "off", "shove_policy": "value"},
+        )
+        state.active_opponents = state.players[1:]
+        player = bot.MyBot()
+        self.assertEqual(player.get_action(state).amount, 1000)
+        player.on_hand_end({"history": state.history + [
+            {"street": "river", "action": "raise", "seat": 0},
+            {"street": "river", "action": "call", "seat": 1},
+        ]})
+        self.assertEqual(player.shove_reads["villain", bot.shove_arm(1000, 1000)], (0, 1))
+        player.shove_reads["villain", bot.shove_arm(1000, 1000)] = (100, 100)
+        self.assertEqual(player.get_action(state).amount, 650)
+        state.parameters.update(shove_policy="off")
+        self.assertEqual(player.get_action(state).amount, 650)
+
+    def test_chase_target_requires_larger_bet_and_bounds_ev_cost(self):
+        state = types.SimpleNamespace(
+            street="river", can_check=True, can_raise=True, current_bet=0, pot=1000, to_call=0, my_stack=4000, variant="nlhe",
+            hole=["As", "Ks"], board=["Qs", "Js", "Ts", "2d", "3h"],
+            players=[{"team_id": "hero", "stack": 4000, "committed": 500},
+                     {"team_id": "villain", "stack": 1000}],
+            me=0, button=0, min_raise_to=100, max_raise_to=4000, big_blind=100,
+            history=[{"street": "river", "action": "check", "seat": 1}],
+            parameters={"bot_logging": "off", "shove_policy": "chase", "chase_target": 1400},
+        )
+        state.active_opponents = state.players[1:]
+        player = bot.MyBot()
+        key = ("villain", bot.shove_arm(1000, 1000))
+        player.shove_reads[key] = (9, 12)
+        self.assertEqual(player.get_action(state).amount, 1000)
+        state.parameters["chase_target"] = 1600
+        self.assertEqual(player.get_action(state).amount, 650)
+        state.parameters["chase_target"] = 1400
+        player.shove_reads[key] = (50, 50)
+        self.assertEqual(player.get_action(state).amount, 650)
+
     def test_sizes(self):
         self.assertEqual(bot.river_sizes(100, 1, 101), [50, 51, 75, 100, 101])
         self.assertEqual(bot.river_sizes(103, 50, 100, 5), [50, 55, 75, 100])

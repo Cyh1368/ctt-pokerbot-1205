@@ -1,4 +1,5 @@
 from json import dumps
+from math import log2
 from time import perf_counter
 from random import Random
 from fractions import Fraction
@@ -12,6 +13,13 @@ from pokerbots.helpers import equity
 LIVE_PARAMETERS = {
     "bot_logging": {
         "type": "choice", "options": ["off", "compact", "debug"], "default": "compact",
+    },
+    "shove_policy": {
+        "type": "choice", "options": ["off", "value", "chase"], "default": "off",
+    },
+    "chase_target": {
+        "type": "integer", "label": "Net chips needed this hand to take the lead",
+        "min": 0, "max": 500000, "default": 0,
     },
     "geometric_value": {"type": "boolean", "default": False},
     "selective_steal": {"type": "boolean", "default": False},
@@ -157,8 +165,7 @@ def choose_size(pot, sizes, hand_class, stats, prior_weight=1, trace=None):
     return best_size
 
 
-def range_size(hole, board, pot, sizes, turn_actions, stats, prior_weight, value_only=False, trace=None, increment=1):
-    """Estimate incremental EV against a weighted range of river holdings."""
+def river_holdings(hole, board, turn_actions):
     hero = rank_hand((*board, *hole))
     remaining = sorted(set(DECK).difference(hole, board))
     distribution = Counter(rank_hand((*board, *cards)) for cards in combinations(remaining, 2))
@@ -174,12 +181,18 @@ def range_size(hole, board, pot, sizes, turn_actions, stats, prior_weight, value
         showdown = (1 + (hero > rank) - (hero < rank)) / 2
         holdings.append((percentile, weight, showdown))
 
+    return holdings, hero, max(distribution)
+
+
+def range_size(hole, board, pot, sizes, turn_actions, stats, prior_weight, value_only=False, trace=None, increment=1):
+    """Estimate incremental EV against a weighted range of river holdings."""
+    holdings, hero, best_opponent = river_holdings(hole, board, turn_actions)
     weight_sum = sum(weight for _, weight, _ in holdings)
     check_ev = sum(weight * showdown * pot for _, weight, showdown in holdings) / weight_sum
     if trace is not None:
         trace.append([0, round(check_ev, 1), 0])
-    unbeatable = hero > max(distribution)
-    never_loses = hero >= max(distribution)
+    unbeatable = hero > best_opponent
+    never_loses = hero >= best_opponent
     if value_only and check_ev < 0.60 * pot:
         return 0, int(unbeatable)
     best_size, best_ev = 0, check_ev + 0.025 * pot
@@ -213,6 +226,31 @@ def range_size(hole, board, pot, sizes, turn_actions, stats, prior_weight, value
         if ev > best_ev:
             best_size, best_ev = size, ev
     return best_size, int(unbeatable) if unbeatable else (2 if never_loses else 0)
+
+
+def shove_arm(size, pot):
+    return round(2 * log2(size / pot))
+
+
+def river_bet_forecast(holdings, pot, size, observed, committed, target):
+    """Return chip EV, probability of reaching the target, and winning calls."""
+    # Stronger holdings continue first. Reads shrink toward a size-aware prior.
+    folds, responses = observed
+    prior = min(0.92, 0.37 + 0.22 * min(2.5, size / pot))
+    fold_fraction = (folds + 12 * prior) / (responses + 12) if size else 0
+    weight_sum = sum(weight for _, weight, _ in holdings)
+    fold_weight = fold_fraction * weight_sum
+    ev = reaches = winning_calls = 0.0
+    for _, weight, share in holdings:
+        folded = min(weight, fold_weight)
+        fold_weight -= folded
+        called = weight - folded
+        payout = share * (pot + 2 * size) - size
+        ev += folded * pot + called * payout
+        reaches += folded * (pot - committed >= target)
+        reaches += called * (int(share * (pot + 2 * size)) - size - committed >= target)
+        winning_calls += called * (share == 1)
+    return ev / weight_sum, reaches / weight_sum, winning_calls / weight_sum
 
 
 def starting_score(hole):
@@ -331,6 +369,8 @@ class MyBot(Bot):
 
     def on_round_start(self, info):
         self.reads = {}
+        self.shove_reads = {}
+        self.pending_shove_read = None
         self.steal_reads = defaultdict(Counter)
         self.steal_spent = 0
         self.pending = None
@@ -344,6 +384,7 @@ class MyBot(Bot):
         self.log_mode = "off"
 
     def on_hand_start(self, state):
+        self.pending_shove_read = None
         self.pending = None
         self.pending_steal = None
         self.geometric_turn = False
@@ -371,6 +412,11 @@ class MyBot(Bot):
                 action = self.baseline(state)
                 if settings.get("selective_steal"):
                     action = self.steal_action(state, action)
+            shove_mode = settings.get("shove_policy", "off")
+            if shove_mode != "off":
+                shove = self.value_shove(state, action, shove_mode, settings.get("chase_target", 0))
+                if shove is not None:
+                    action, policy = shove, "shove_" + shove_mode
         except Exception as error:
             if logging != "off":
                 self.emit_log("error", street=state.street, error=type(error).__name__)
@@ -390,6 +436,62 @@ class MyBot(Bot):
                               position=getattr(state, "position", None), mode=mode)
             self.emit_log("decision", **record)
         return action
+
+    def value_shove(self, state, action, mode, target):
+        if (state.street != "river" or not state.can_check or not state.can_raise
+                or state.current_bet or len(state.active_opponents) != 1 or not state.pot):
+            return None
+        order = lambda seat: (seat - state.button - 1) % len(state.players)
+        last = state.history[-1] if state.history else None
+        seat = field(last, "seat")
+        if (seat is None or seat == state.me or field(last, "street") != "river" or field(last, "action") != "check"
+                or order(state.me) <= order(seat)):
+            return None
+        opponent = state.players[seat]
+        team = field(opponent, "team_id")
+        if team is None or field(opponent, "folded") or field(opponent, "all_in"):
+            return None
+        own = state.players[state.me]
+        committed = field(own, "committed", 0)
+        minimum = state.min_raise_to
+        shove = min(state.max_raise_to, field(opponent, "stack", 0))
+        original = self.last_raise_to if isinstance(action, Raise) else 0
+        if original:
+            self.pending_shove_read = (team, shove_arm(min(original, shove), state.pot),
+                                       len(state.history), state.me, seat) if shove else None
+        if shove < minimum or original >= shove:
+            return None
+        turn_actions = tuple(field(record, "action") for record in state.history
+                             if field(record, "seat") == seat and field(record, "street") == "turn")
+        holdings, hero, best_opponent = river_holdings(state.hole, state.board, turn_actions)
+        # The comparison prices calls. Restrict smaller-bet comparisons to
+        # strong value and require a chip margin for uncertain response estimates.
+        if hero < best_opponent and (mode == "value" or not target):
+            return None
+        standard = min(shove, max(minimum, round(0.65 * state.pot)))
+        sizes = {0, original}
+        if standard < shove:
+            sizes.add(standard)
+        def forecast(size):
+            key = (team, shove_arm(size, state.pot)) if size else None
+            return river_bet_forecast(holdings, state.pot, size, self.shove_reads.get(key, (0, 0)),
+                                      committed, target)
+        alternatives = [forecast(size) for size in sizes]
+        ev, reach, winning_calls = forecast(shove)
+        best_ev = max(result[0] for result in alternatives)
+        value = hero >= best_opponent and winning_calls >= 0.10 and ev > best_ev + 0.025 * state.pot
+        chase = (mode == "chase" and target > max(0, state.pot - committed)
+                 and target <= state.pot + shove - committed and winning_calls >= 0.10
+                 and reach >= max(result[1] for result in alternatives) + 0.05
+                 and ev >= best_ev - state.big_blind)
+        if not (value or chase):
+            return None
+        self.pending = None
+        self.pending_shove_read = (team, shove_arm(shove, state.pot), len(state.history), state.me, seat)
+        if self.log_detail is not None:
+            self.log_detail.update(shove_ev=round(ev, 1), alternate_ev=round(best_ev, 1),
+                                   target_probability=round(reach, 3), reason="value" if value else "chase")
+        return self.log_raise(state, shove)
 
     def geometric_action(self, state):
         if state.street not in ("turn", "river") or not state.can_check or not state.can_raise:
@@ -686,6 +788,18 @@ class MyBot(Bot):
                 return
 
     def on_hand_end(self, result):
+        pending, self.pending_shove_read = self.pending_shove_read, None
+        if pending is not None:
+            team, arm, index, hero, villain = pending
+            actions = (field(result, "history", ()) or ())[index:index+2]
+            if (len(actions) == 2 and field(actions[0], "seat") == hero
+                    and field(actions[0], "action") in ("raise", "bet", "all_in")
+                    and field(actions[1], "seat") == villain
+                    and not any(coerced(action) for action in actions)):
+                response = field(actions[1], "action")
+                if response in ("call", "fold", "raise", "all_in"):
+                    folds, count = self.shove_reads.get((team, arm), (0, 0))
+                    self.shove_reads[team, arm] = (folds + (response == "fold"), count + 1)
         self.record_public_steals(result)
         if self.pending_steal is not None:
             key, index, hero, villain, trial = self.pending_steal
