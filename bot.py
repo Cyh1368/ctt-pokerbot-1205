@@ -15,7 +15,7 @@ LIVE_PARAMETERS = {
         "type": "choice", "options": ["off", "compact", "debug"], "default": "compact",
     },
     "shove_policy": {
-        "type": "choice", "options": ["off", "value", "chase", "top_three"], "default": "off",
+        "type": "choice", "options": ["off", "value", "chase", "top_three", "deep_top_three"], "default": "off",
     },
     "chase_target": {
         "type": "integer", "label": "Net chips needed this hand to take the lead",
@@ -437,10 +437,12 @@ class MyBot(Bot):
                 if settings.get("selective_steal"):
                     action = self.steal_action(state, action)
             shove_mode = settings.get("shove_policy", "off")
-            if shove_mode == "top_three":
+            if shove_mode in ("top_three", "deep_top_three"):
                 jam = self.top_three_action(state, action, settings)
+                if jam is None and shove_mode == "deep_top_three":
+                    jam = self.deep_pressure(state, action, settings)
                 if jam is not None:
-                    action, policy = jam, "top_three"
+                    action, policy = jam, shove_mode
             elif shove_mode != "off":
                 shove = self.value_shove(state, action, shove_mode, settings.get("chase_target", 0))
                 if shove is not None:
@@ -568,6 +570,50 @@ class MyBot(Bot):
         # Check: see the rest of the hand without adding chips.
         return hand_equity * state.pot - committed
 
+    def deep_pressure(self, state, action, settings):
+        """Use ordinary raises to enter and build pots at starting-stack depth."""
+        if (not state.can_raise or self.pending is not None or self.pending_steal is not None
+                or not 60 <= state.my_stack / state.big_blind <= 110):
+            return None
+        blind = state.big_blind
+        pot = state.pot
+        if state.street == "preflop":
+            raises = sum(field(record, "action") in ("raise", "bet", "all_in")
+                         for record in state.history if field(record, "street") == "preflop")
+            ranks = sorted((RANKS.index(card[0]) + 2 for card in state.hole), reverse=True)
+            high, low = ranks
+            suited = state.hole[0][1] == state.hole[1][1]
+            late = (state.button - state.me) % len(state.players) <= 1
+            unopened = raises == 0 and state.current_bet == blind and pot == 1.5 * blind
+            late_open = late and (starting_score(state.hole) >= 11.5
+                                  or high == 14 and (suited or low <= 5))
+            premium = (high == low and high >= 12) or ranks == [14, 13]
+            if unopened and late_open:
+                target = 3 * blind
+            elif raises == 1 and len(state.active_opponents) == 1 and premium:
+                target = 3 * state.current_bet
+            else:
+                return None
+            reason = "deep_open" if unopened else "deep_three_bet"
+        elif (state.street in ("flop", "turn") and state.can_check and not state.current_bet
+              and len(state.active_opponents) == 1 and pot >= 8 * blind):
+            opponent = next(p for i, p in enumerate(state.players)
+                            if i != state.me and field(p, "team_id") is not None
+                            and not field(p, "folded", False))
+            effective = min(state.my_stack, field(opponent, "stack", 0))
+            # Set up a next-street jam of roughly 1.5 pot if called.
+            target = min(effective - 1, round((effective - 1.5 * pot) / 4))
+            if not 0.55 * pot <= target <= 1.25 * pot or conditioned_equity(state) < 0.72:
+                return None
+            reason = "deep_setup"
+        else:
+            return None
+        if not state.min_raise_to <= target <= state.max_raise_to or target <= (self.last_raise_to or 0):
+            return None
+        if self.log_detail is not None:
+            self.log_detail["reason"] = reason
+        return self.log_raise(state, target)
+
     def top_three_action(self, state, action, settings):
         """Opt-in rank-aware stack-in preset (research-proposal-4).
 
@@ -578,6 +624,8 @@ class MyBot(Bot):
         EV than the selected budget when already in contention.
         """
         target = settings.get("top_three_target", 0) or 0
+        deep_mode = settings.get("shove_policy") == "deep_top_three"
+        progress = 0.65 * target if deep_mode else target
         # Retain the current opponent-aware value shove on the river.
         if state.street == "river":
             value = self.value_shove(state, action, "value", target)
@@ -600,12 +648,17 @@ class MyBot(Bot):
         # i.e. how far below break-even we accept for rank reasons. A larger
         # budget is therefore less selective, not more.
         if state.to_call and any(field(state.players[i], "all_in", False) for i in opponents):
+            if deep_mode and len(opponents) != 1:
+                return None
             price = state.to_call / max(1, state.pot + state.to_call)
             hand_equity = (conditioned_equity(state) if len(opponents) == 1 else
                            equity(state.hole, state.board, len(opponents), state.variant, iterations=200))
             tolerance = {"chip_ev": 0.0, "moderate": 0.02, "aggressive": 0.05}.get(
                 settings.get("risk_budget", "moderate"), 0.02)
-            reaches = state.pot - committed >= target
+            if deep_mode:
+                budget = TOP_THREE_RISK_BB.get(settings.get("risk_budget", "moderate"), 1.5) * blind
+                tolerance = min(tolerance, budget / max(1, state.pot + state.to_call))
+            reaches = state.pot - committed >= progress
             if (isinstance(action, Fold) and "call" in state.legal
                     and reaches and hand_equity >= price - tolerance):
                 if self.log_detail is not None:
@@ -628,19 +681,32 @@ class MyBot(Bot):
         team = field(state.players[seat], "team_id")
         if team is None:
             return None
-        effective = min(state.my_stack, field(state.players[seat], "stack", 0))
+        opponent = state.players[seat]
+        effective = min(state.my_stack, field(opponent, "stack", 0))
         bb_stack = effective / blind
-        if not TOP_THREE_MIN_BB <= bb_stack < TOP_THREE_MAX_BB:
+        maximum_depth = 111 if deep_mode else TOP_THREE_MAX_BB
+        if not TOP_THREE_MIN_BB <= bb_stack < maximum_depth:
             return None
+        if bb_stack >= TOP_THREE_MAX_BB:
+            if state.street == "preflop":
+                raises = sum(field(record, "action") in ("raise", "bet", "all_in") for record in state.history)
+                ranks = sorted((RANKS.index(card[0]) + 2 for card in state.hole), reverse=True)
+                if raises < 2 or ranks not in ([14, 14], [13, 13]):
+                    return None
+            elif state.street not in ("flop", "turn") or effective > 1.6 * state.pot:
+                return None
         bucket = "short" if bb_stack < 30 else "mid"
 
         # Reconstruct the matched all-in from the call portion, the increment the
         # opponent actually matches, and any uncalled excess returned to hero.
         # Treating the whole raise as matched overstates the gain when part of it
         # only calls an existing bet (research-proposal-5 item 4).
-        win_net, lose_net, fold_net, matched, _ = self._commit_net(state, seat, state.my_stack)
-        # Rank relevance: a normal pot win is insufficient but winning the jam is.
-        if not (win_net >= target > fold_net):
+        jam_to = min(state.max_raise_to, own_bet + state.my_stack,
+                     field(opponent, "stack", 0) + field(opponent, "bet", 0))
+        if jam_to < state.min_raise_to:
+            return None
+        win_net, lose_net, fold_net, matched, _ = self._commit_net(state, seat, jam_to - own_bet)
+        if not matched or not (win_net >= progress > fold_net):
             return None
 
         # Hand-quality gate and equity against the continuing range.
@@ -660,9 +726,14 @@ class MyBot(Bot):
         fold = self.jam_fold_rate(team, arm, prior)
         called_ev = hand_equity * win_net + (1 - hand_equity) * lose_net
         shove_ev = fold * fold_net + (1 - fold) * called_ev
-        reach = (fold * (fold_net >= target)
-                 + (1 - fold) * (hand_equity * (win_net >= target)
-                                 + (1 - hand_equity) * (lose_net >= target)))
+        reach = (1 - fold) * hand_equity
+        if deep_mode and win_net < target:
+            reach *= win_net / target
+        if deep_mode and isinstance(action, Raise) and self.last_raise_to:
+            alt_win, _, _, _, _ = self._commit_net(state, seat, self.last_raise_to - own_bet)
+            if alt_win >= progress:
+                alt_reach = 0.6 * hand_equity * min(1, alt_win / target)
+                reach -= alt_reach
         # Price the jam against the action we would otherwise take, not against
         # zero absolute hand P&L; the budget bounds the chip-EV we sacrifice.
         alt_ev = self._action_ev(state, action, committed, hand_equity, seat)
@@ -684,7 +755,7 @@ class MyBot(Bot):
         self.pending_shove_read = (team, arm, len(state.history), state.me, seat)
         if self.log_detail is not None:
             self.log_detail["jam_gate"] = "pass"
-        return self.log_raise(state, own_bet + state.my_stack)
+        return self.log_raise(state, jam_to)
 
     def geometric_action(self, state):
         if state.street not in ("turn", "river") or not state.can_check or not state.can_raise:

@@ -211,6 +211,45 @@ class RiverTests(unittest.TestCase):
             active_opponents=[1],
         )
 
+    def test_deep_pressure_opens_cutoff_and_sets_up_turn_shove(self):
+        player = bot.MyBot()
+        state = self._tt_state("preflop", ["As", "3h"], [], 10000, 9900, 0)
+        state.button = 1
+        state.to_call = 100
+        state.history = [{"street": "preflop", "seat": 1, "action": "big_blind"}]
+        state.parameters = {"shove_policy": "deep_top_three", "bot_logging": "off"}
+        with patch.object(player, "baseline", return_value=bot.Fold()):
+            self.assertEqual(player.get_action(state).amount, 300)
+            state.parameters["shove_policy"] = "off"
+            self.assertIsInstance(player.get_action(state), bot.Fold)
+
+        state.street, state.board = "flop", ["Ad", "7c", "3s"]
+        state.pot, state.current_bet, state.to_call = 2000, 0, 0
+        state.my_stack = 8000
+        state.players[1]["stack"] = 8000
+        state.can_check = True
+        state.parameters["shove_policy"] = "deep_top_three"
+        with (patch.object(bot, "conditioned_equity", return_value=0.8),
+              patch.object(player, "baseline", return_value=bot.Check())):
+            self.assertEqual(player.get_action(state).amount, 1250)
+
+    def test_deep_premium_commit_can_make_progress_without_reaching_cutoff(self):
+        player = bot.MyBot()
+        state = self._tt_state("preflop", ["As", "Ah"], [], 9000, 7800, 1000, to_call=1200)
+        state.players[0].update(bet=1000)
+        state.players[1].update(bet=2200, committed=2200)
+        state.pot, state.current_bet = 3200, 2200
+        state.min_raise_to, state.max_raise_to = 3400, 10000
+        state.history = [{"street": "preflop", "action": "raise", "seat": seat}
+                         for seat in (0, 1)]
+        params = {"shove_policy": "deep_top_three", "top_three_target": 10772,
+                  "risk_budget": "aggressive", "hands_remaining": "few"}
+        with patch.object(bot, "equity", return_value=0.85):
+            self.assertIsNone(player.top_three_action(state, bot.Call(), dict(params, shove_policy="top_three")))
+            self.assertEqual(player.top_three_action(state, bot.Call(), params).amount, 10000)
+            state.hole = ["Qs", "Qh"]
+            self.assertIsNone(player.top_three_action(state, bot.Call(), params))
+
     def test_top_three_preset_is_opt_in_and_rank_gated(self):
         player = bot.MyBot()
         params = {"shove_policy": "top_three", "top_three_target": 1500, "risk_budget": "moderate",

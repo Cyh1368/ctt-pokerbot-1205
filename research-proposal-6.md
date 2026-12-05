@@ -1,0 +1,35 @@
+# Research proposal 6 for CQG PokerBots
+## Take the risks that can pay a top-three prize
+
+**Build a separate `prize_chase` preset and start taking meaningful stack risk earlier when the projected prize cutoff is far away.** Optimize for the probability of finishing in the cumulative top three. When fourth and last pay the same, the experimental policy can take a negative chip-EV action if it raises the chance of getting paid. Keep the current `deep_top_three` preset as the comparison.
+
+### What this leaderboard changes
+
+The pasted leaderboard is ordered by **ROUND**. Sorting its **TOTAL** column gives this cumulative top three:
+
+| Cumulative place | Team | Total | This round |
+|---:|---|---:|---:|
+| 1 | Andrew Hwang | +100,768 | +100,433 |
+| 2 | ShoveAllIn | +54,527 | +55,864 |
+| 3 | Aaron Liu | +22,349 | +7,800 |
+
+Pierce is third for the round at +30,017 and shows +17 cumulative. At the observed cumulative cutoff, strict qualification from breakeven takes **+22,350**. A clean fresh-stack double-up earns +10,000, and two separate +10,000 wins earn +20,000. A 10,000 → 20,000 → 40,000 stack earns +30,000 in two wins if the second opponent covers 20,000 and there were no rebuys. After one 10,000-chip bust, the same 40,000 ending stack earns only +20,000 net in that round. This makes **chaining large wins and finding opponents who can pay them** central to the strategy. Scores and coverage can change before the final hand. The snapshot shows what is possible, with Andrew up more than 100,000 despite four rebuys, but it does not reveal the leaders' jam frequencies, calling ranges, or causal strategy. [Scoring, stacks, and rebuys](spec.md)
+
+### What to build
+
+1. **Replace the one-hand progress hurdle with a path to qualification.** Today's `deep_top_three` uses a minimum gain of 65% of the manual target and caps the aggressive chip-EV allowance at 3 BB. At a 22,350 gap, its minimum gain is about 14,528, so after a fresh buy-in it can reject a full +10,000 heads-up double-up. For the new preset, estimate future prize probability as a function of cumulative P&L, current stack, opponent coverage, table mix, and time left. A win that builds a stack capable of taking the second swing can have high option value. Count each rebuy as a loss in the score and reset the available stack according to the rules. [Current bot](bot.py) · [Competition rules](spec.md)
+2. **Offer real stack-ins from the opening orbit.** At 70–110 BB, include direct jams with QQ+ and AK against demonstrated loose callers or raise-heavy opponents, and test widening to JJ, TT and AQs as separate arms against those same profiles. Compare with large 3-bets and 4-bets. Against opponents who rarely call an open shove, test raising large enough to build a low stack-to-pot ratio and jam the next street. When a pot can pay off a substantial part of the gap, compare flop and turn jams with strong made hands and high-equity draws against smaller bets and checking. Tune by caller type and effective stack. Avoid counting an uncalled 100 BB shove as a 100 BB scoring opportunity.
+3. **Do not rely on a player covering the whole second swing.** Score the total each candidate can win from the actual opponents in the hand. Test value isolation of covering callers and deliberate pursuit of multiple smaller stack wins when nobody covers. Against a wide jammer, include wider calls as their own candidate, using the price and equity against their actual jam range. For multiway stack-ins, model who can call at each price, correlated ranges, and side pots. Keep heads-up evaluation as the first implementation and add multiway only after the accounting checks pass. [Starter hand engine](pokerbots-starter/pokerbots/engine/table.py)
+4. **Set a prize-driven urgency schedule.** If ordinary play has very low projected qualification probability, let `prize_chase` consider substantial chip-EV sacrifices early enough to allow multiple wins. Test 3, 10 and 25 BB EV-sacrifice caps and a prize-only arm with no chip-EV cap. Use the same response uncertainty and opponent model in all arms. When ahead of the projected cutoff, let a large downside to prize probability veto speculative jams. Expose manual settings for the gap to third, time remaining, and prize-only versus bounded risk. The bot can read live parameters from hand state. Supply leaderboard information through the live control. [Live strategy](spec.md)
+
+### How to score decisions
+
+For each legal candidate, branch on folds, calls and raises. For each contested branch, estimate wins, ties and losses against the continuing ranges. Update our cumulative score and stack, and update the rival's score when their chips change hands. Then roll out the remaining hands under the same preset, or look up a value table indexed by score gap, effective stacks and time left. The decision metric is the fraction of futures ending with cumulative rank at most three. Use net score and exposure to estimation error as tie-breakers when prize probabilities are effectively equal. Keep chip EV visible in the logs to quantify how much the policy is paying for upside.
+
+Resolve the target against a projected distribution of final third place. Use **+22,349** as an observed cumulative scenario, alongside moving cutoffs such as +15,000, +30,000 and +50,000. Exercise cases where 10,000, 20,000 and 40,000 stacks are available to call, where tables break before a second swing, and where one early loss forces a rebuy. Give the optimizer fewer future decisions as the clock expires. A slow extra betting street can cost another hand in a 22-minute round. [Decision pacing and format](spec.md)
+
+### Next experiment
+
+- **Compare five policies.** Baseline, current `deep_top_three`, fixed wider stack-ins, bounded `prize_chase`, and uncapped `prize_chase`. Add indiscriminate shoving as a stress control. Ablate deep preflop opens, larger 3-bets, shove calls, and early postflop commitments to identify what creates the prize gain.
+- **Use common deal streams and a full-field cutoff.** Run paired independent tournaments in the starter engine, with realistic field size, table rotation, 50-rebuy limits, and 22-minute action pacing. Compare 6-, 10-, and 15-hand planning horizons alongside timed runs. Seed from the cumulative snapshot for a remaining-round study, and run fresh three-round tournaments as a separate validation. Include loose callers, wide jammers, overfolders, and opponents that tighten after observing a shove. [Starter runner](pokerbots-starter/local_match.py) · [Competition rules](spec.md)
+- **Promote on prize probability.** Rank presets by paired cumulative top-three rate on held-out seeds and opponent mixtures. Report uncertainty across independent tournaments. Record share of hands with a meaningful called stack-in, matched BB, time to first and second stack-sized win, score recovered after the first bust, and threshold crossings. Show net P&L, rebuys, and tail losses so the team can see the cost of the higher-variance preset. Keep each policy opt-in until tested with the starter engine and verified on the active live revision.
