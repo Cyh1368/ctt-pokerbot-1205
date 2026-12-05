@@ -197,6 +197,46 @@ class RiverTests(unittest.TestCase):
         player.on_round_start(None)
         self.assertEqual(player.reads, {})
 
+    def _tt_state(self, street, hole, board, my_stack, opp_stack, committed, opp_allin=False, to_call=0):
+        return types.SimpleNamespace(
+            street=street, me=0, button=1, big_blind=100, variant="nlhe", rules={},
+            hole=list(hole), board=list(board), my_stack=my_stack, can_raise=True, can_check=to_call == 0,
+            to_call=to_call, current_bet=100 + to_call, pot=150 + to_call,
+            min_raise_to=200, max_raise_to=my_stack + 50, legal=["fold", "call", "raise"],
+            history=[{"street": street, "seat": 1, "action": "check"}],
+            players=[{"team_id": "hero", "stack": my_stack, "bet": 50, "committed": committed,
+                      "folded": False, "all_in": False},
+                     {"team_id": "v", "stack": opp_stack, "bet": 100, "committed": 100,
+                      "folded": False, "all_in": opp_allin}],
+            active_opponents=[1],
+        )
+
+    def test_top_three_preset_is_opt_in_and_rank_gated(self):
+        player = bot.MyBot()
+        params = {"shove_policy": "top_three", "top_three_target": 1500, "risk_budget": "moderate",
+                  "hands_remaining": "some", "bot_logging": "off", "reference_policy": True,
+                  "calibrated_preflop": True, "street_range_weights": True}
+        short = self._tt_state("preflop", ["As", "Ks"], [], 1950, 1900, 50)
+        # A double-up can reach the target but a normal pot win cannot: jam all-in.
+        self.assertIsInstance(player.top_three_action(short, bot.Fold(), params), bot.Raise)
+        # Already in contention (a normal win reaches): do not force a stack-in.
+        self.assertIsNone(player.top_three_action(short, bot.Fold(), dict(params, top_three_target=50)))
+        # No target set: preset stays off.
+        self.assertIsNone(player.top_three_action(short, bot.Fold(), dict(params, top_three_target=0)))
+        # Weak hand: no jam.
+        self.assertIsNone(player.top_three_action(self._tt_state("preflop", ["7d", "2c"], [], 1950, 1900, 50),
+                                                  bot.Fold(), params))
+        # Deep effective stack: keep chip-EV lines, no initiating jam.
+        self.assertIsNone(player.top_three_action(self._tt_state("preflop", ["As", "Ks"], [], 9900, 9900, 50),
+                                                  bot.Fold(), params))
+        # Facing an all-in: upgrade a fold only when winning reaches the target.
+        face = self._tt_state("river", ["7c", "7h"], ["Qs", "Jc", "7d", "2h", "3s"],
+                              1950, 0, 100, opp_allin=True, to_call=1900)
+        face.can_raise = False  # facing a shove you usually cannot re-raise
+        face.legal = ["fold", "call"]
+        self.assertIsInstance(player.top_three_action(face, bot.Fold(), params), bot.Call)
+        self.assertIsNone(player.top_three_action(face, bot.Fold(), dict(params, top_three_target=5000)))
+
 
 def synthetic():
     sizes = {"standard": [50, 75, 100], "boundary": [50, 51, 75, 100, 101],
