@@ -63,7 +63,8 @@ TOP_THREE_OPEN_SCORE = {"short": 10.5, "mid": 12.0}
 TOP_THREE_POSTFLOP_EQ = {"short": 0.60, "mid": 0.64}
 # Minimum probability of reaching the target required to jam, by hands left.
 TOP_THREE_MIN_REACH = {"few": 0.16, "some": 0.22, "many": 0.28}
-# Largest chip-EV sacrifice (in big blinds) allowed by the risk budget.
+# Largest chip-EV sacrifice relative to the action we would otherwise take
+# (in big blinds) allowed by the risk budget.
 TOP_THREE_RISK_BB = {"chip_ev": 0.0, "moderate": 1.5, "aggressive": 3.0}
 
 
@@ -525,6 +526,48 @@ class MyBot(Bot):
         folds, count = self.shove_reads.get((team, arm), (0, 0))
         return (folds + 8 * prior) / (count + 8)
 
+    def _commit_net(self, state, seat, add):
+        """Heads-up net chips from hand start for committing ``add`` more chips.
+
+        Returns ``(win_net, lose_net, fold_net, matched, vill_in)``. ``matched``
+        is the portion of ``add`` actually contested by the opponent; any uncalled
+        excess is returned to hero, so it never enters the loss. When part of a
+        raise only calls an existing bet, ``vill_in`` (and so the win) is smaller
+        than ``add``, which the naive ``pot + 2 * add`` model overstates.
+        """
+        own = state.players[state.me]
+        opp = state.players[seat]
+        committed = field(own, "committed", 0)
+        own_bet = field(own, "bet", 0)
+        opp_bet = field(opp, "bet", 0)
+        opp_committed = field(opp, "committed", 0)
+        opp_stack = field(opp, "stack", 0)
+        vill_in = min(opp_stack, max(0, own_bet + add - opp_bet))
+        matched = max(0, min(add, opp_committed + vill_in - committed))
+        win_net = state.pot + vill_in - committed
+        lose_net = -(committed + matched)
+        fold_net = state.pot - committed
+        return win_net, lose_net, fold_net, matched, vill_in
+
+    def _action_ev(self, state, action, committed, hand_equity, seat):
+        """Approximate net chip EV from hand start of the action we would take."""
+        if isinstance(action, Fold):
+            return -committed
+        to_call = min(getattr(state, "to_call", 0), state.my_stack)
+        if isinstance(action, Call):
+            return (hand_equity * (state.pot - committed)
+                    + (1 - hand_equity) * (-(committed + to_call)))
+        if isinstance(action, Raise):
+            size = max(0, (self.last_raise_to or 0) - field(state.players[state.me], "bet", 0))
+            if size <= 0:
+                return hand_equity * state.pot - committed
+            win_net, lose_net, fold_net, _, _ = self._commit_net(state, seat, size)
+            # A smaller value bet gets called more often than a jam: use a fixed
+            # mid prior so the alternative is not credited with jam fold equity.
+            return 0.4 * fold_net + 0.6 * (hand_equity * win_net + (1 - hand_equity) * lose_net)
+        # Check: see the rest of the hand without adding chips.
+        return hand_equity * state.pot - committed
+
     def top_three_action(self, state, action, settings):
         """Opt-in rank-aware stack-in preset (research-proposal-4).
 
@@ -552,54 +595,59 @@ class MyBot(Bot):
         own_bet = field(own, "bet", 0)
 
         # Facing an all-in: only upgrade a fold to a call when winning reaches
-        # the target and the call is at least chip-EV break-even vs the jam range.
+        # the target. Price the call against the actual jam range (chip-EV floor
+        # at break-even) and treat the risk budget purely as rank-risk tolerance,
+        # i.e. how far below break-even we accept for rank reasons. A larger
+        # budget is therefore less selective, not more.
         if state.to_call and any(field(state.players[i], "all_in", False) for i in opponents):
             price = state.to_call / max(1, state.pot + state.to_call)
             hand_equity = (conditioned_equity(state) if len(opponents) == 1 else
                            equity(state.hole, state.board, len(opponents), state.variant, iterations=200))
-            allow = {"chip_ev": 0.0, "moderate": 0.03, "aggressive": 0.06}.get(
-                settings.get("risk_budget", "moderate"), 0.03)
+            tolerance = {"chip_ev": 0.0, "moderate": 0.02, "aggressive": 0.05}.get(
+                settings.get("risk_budget", "moderate"), 0.02)
+            reaches = state.pot - committed >= target
             if (isinstance(action, Fold) and "call" in state.legal
-                    and state.pot - committed >= target and hand_equity >= price + allow):
+                    and reaches and hand_equity >= price - tolerance):
                 if self.log_detail is not None:
                     self.log_detail.update(reason="top_three_call", eq=round(hand_equity, 3),
-                                           price=round(price, 3))
+                                           price=round(price, 3), tolerance=tolerance)
                 return Call()
+            if self.log_detail is not None:
+                self.log_detail.update(reason="top_three_call_gate", eq=round(hand_equity, 3),
+                                       price=round(price, 3), reaches=bool(reaches))
             return None
 
         if not state.can_raise:
             return None
-        callers = [i for i in opponents if not field(state.players[i], "all_in", False)]
-        if not callers:
+        # A single contesting opponent only: an all-in third player would create a
+        # side pot the heads-up net model does not price (research-proposal-5
+        # item 2: require explicit side-pot modeling beyond heads-up postflop).
+        if len(opponents) != 1 or field(state.players[opponents[0]], "all_in", False):
             return None
-        effective = min(state.my_stack, min(field(state.players[s], "stack", 0) for s in callers))
-        bb_stack = effective / blind
-        if not TOP_THREE_MIN_BB <= bb_stack < TOP_THREE_MAX_BB:
-            return None
-        # Multiway jams need side-pot modeling: isolate heads-up postflop and
-        # allow at most two live players preflop (SBvBB, LP vs opener, vs limpers).
-        if state.street != "preflop" and len(callers) != 1:
-            return None
-        if state.street == "preflop" and len(callers) > 2:
-            return None
-        bucket = "short" if bb_stack < 30 else "mid"
-
-        # Rank relevance: a normal pot win is insufficient but winning the jam is.
-        seat = min(callers, key=lambda s: field(state.players[s], "stack", 0))
+        seat = opponents[0]
         team = field(state.players[seat], "team_id")
         if team is None:
             return None
-        risk = min(state.max_raise_to, own_bet + effective) - own_bet
-        win_net = state.pot + risk - committed
-        normal_net = state.pot - committed
-        if not (win_net >= target > normal_net):
+        effective = min(state.my_stack, field(state.players[seat], "stack", 0))
+        bb_stack = effective / blind
+        if not TOP_THREE_MIN_BB <= bb_stack < TOP_THREE_MAX_BB:
+            return None
+        bucket = "short" if bb_stack < 30 else "mid"
+
+        # Reconstruct the matched all-in from the call portion, the increment the
+        # opponent actually matches, and any uncalled excess returned to hero.
+        # Treating the whole raise as matched overstates the gain when part of it
+        # only calls an existing bet (research-proposal-5 item 4).
+        win_net, lose_net, fold_net, matched, _ = self._commit_net(state, seat, state.my_stack)
+        # Rank relevance: a normal pot win is insufficient but winning the jam is.
+        if not (win_net >= target > fold_net):
             return None
 
         # Hand-quality gate and equity against the continuing range.
         if state.street == "preflop":
             if starting_score(state.hole) < TOP_THREE_OPEN_SCORE[bucket]:
                 return None
-            hand_equity = max(0.0, equity(state.hole, state.board, len(callers),
+            hand_equity = max(0.0, equity(state.hole, state.board, 1,
                                           state.variant, iterations=200) - 0.06)
         else:
             hand_equity = conditioned_equity(state)
@@ -607,26 +655,36 @@ class MyBot(Bot):
                 return None
 
         # Fold probability: a size/stack-aware prior shrunk toward observed jams.
-        prior = (min(0.75, 0.42 + 0.004 * (bb_stack - TOP_THREE_MIN_BB))
-                 * (0.72 ** (len(callers) - 1)))
-        arm = shove_arm(risk, state.pot) if state.pot else 0
+        prior = min(0.75, 0.42 + 0.004 * (bb_stack - TOP_THREE_MIN_BB))
+        arm = shove_arm(matched, state.pot) if state.pot else 0
         fold = self.jam_fold_rate(team, arm, prior)
-        reach = (1 - fold) * hand_equity  # folding never reaches (target > normal_net)
-        ev = (fold * normal_net
-              + (1 - fold) * (hand_equity * (state.pot + 2 * risk) - committed - risk))
+        called_ev = hand_equity * win_net + (1 - hand_equity) * lose_net
+        shove_ev = fold * fold_net + (1 - fold) * called_ev
+        reach = (fold * (fold_net >= target)
+                 + (1 - fold) * (hand_equity * (win_net >= target)
+                                 + (1 - hand_equity) * (lose_net >= target)))
+        # Price the jam against the action we would otherwise take, not against
+        # zero absolute hand P&L; the budget bounds the chip-EV we sacrifice.
+        alt_ev = self._action_ev(state, action, committed, hand_equity, seat)
+        sacrifice = alt_ev - shove_ev
         allowance = TOP_THREE_RISK_BB.get(settings.get("risk_budget", "moderate"), 1.5) * blind
-        if (reach < TOP_THREE_MIN_REACH.get(settings.get("hands_remaining", "many"), 0.22)
-                or ev < -allowance):
+        min_reach = TOP_THREE_MIN_REACH.get(settings.get("hands_remaining", "many"), 0.22)
+        if self.log_detail is not None:
+            self.log_detail.update(reason="top_three_jam", bucket=bucket, eq=round(hand_equity, 3),
+                                   fold=round(fold, 3), matched=matched, called_ev=round(called_ev, 1),
+                                   shove_ev=round(shove_ev, 1), alt_ev=round(alt_ev, 1),
+                                   sacrifice=round(sacrifice, 1), reach=round(reach, 3),
+                                   rank_gain=round(reach, 3), target=target)
+        if reach < min_reach or sacrifice > allowance:
+            if self.log_detail is not None:
+                self.log_detail["jam_gate"] = "reach" if reach < min_reach else "sacrifice"
             return None
 
         self.pending = None
-        if len(callers) == 1:
-            self.pending_shove_read = (team, arm, len(state.history), state.me, seat)
+        self.pending_shove_read = (team, arm, len(state.history), state.me, seat)
         if self.log_detail is not None:
-            self.log_detail.update(reason="top_three_jam", bucket=bucket,
-                                   eq=round(hand_equity, 3), fold=round(fold, 3),
-                                   reach=round(reach, 3), ev=round(ev, 1), target=target)
-        return self.log_raise(state, own_bet + risk)
+            self.log_detail["jam_gate"] = "pass"
+        return self.log_raise(state, own_bet + state.my_stack)
 
     def geometric_action(self, state):
         if state.street not in ("turn", "river") or not state.can_check or not state.can_raise:

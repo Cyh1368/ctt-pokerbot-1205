@@ -237,6 +237,43 @@ class RiverTests(unittest.TestCase):
         self.assertIsInstance(player.top_three_action(face, bot.Fold(), params), bot.Call)
         self.assertIsNone(player.top_three_action(face, bot.Fold(), dict(params, top_three_target=5000)))
 
+    def test_top_three_jam_model_matches_and_prices(self):
+        player = bot.MyBot()
+        params = {"shove_policy": "top_three", "top_three_target": 1500, "risk_budget": "moderate",
+                  "hands_remaining": "some", "bot_logging": "off", "reference_policy": True,
+                  "calibrated_preflop": True, "street_range_weights": True}
+        # Matched-chip net: hero faces a 1500 bet, opponent has 500 left. Only the
+        # 500 increment is matched; the naive pot + 2*add model would overstate.
+        facing = types.SimpleNamespace(
+            me=0, pot=2000, players=[{"team_id": "hero", "bet": 500, "committed": 500, "stack": 2000},
+                                     {"team_id": "v", "bet": 1500, "committed": 1500, "stack": 500}])
+        win, lose, fold, matched, vill = player._commit_net(facing, 1, 2000)
+        self.assertEqual((win, lose, fold, matched, vill), (2000, -2000, 1500, 1500, 500))
+        # A live opponent plus an all-in third player is a side pot: no initiating jam.
+        sidepot = types.SimpleNamespace(
+            street="preflop", me=0, button=1, big_blind=100, variant="nlhe", rules={},
+            hole=["As", "Ks"], board=[], my_stack=1950, can_raise=True, can_check=False,
+            to_call=50, current_bet=100, pot=250, min_raise_to=200, max_raise_to=2000,
+            legal=["fold", "call", "raise"], history=[],
+            players=[{"team_id": "hero", "stack": 1950, "bet": 50, "committed": 50, "folded": False, "all_in": False},
+                     {"team_id": "v", "stack": 1900, "bet": 100, "committed": 100, "folded": False, "all_in": False},
+                     {"team_id": "w", "stack": 0, "bet": 100, "committed": 100, "folded": False, "all_in": True}],
+            active_opponents=[1, 2])
+        self.assertIsNone(player.top_three_action(sidepot, bot.Fold(), params))
+        # Risk budget is rank-risk tolerance: aggressive calls below break-even
+        # where chip_ev will not.
+        face = self._tt_state("river", ["Ah", "Kh"], ["Qs", "Jc", "7d", "2h", "3s"],
+                              1950, 0, 100, opp_allin=True, to_call=1900)
+        face.can_raise, face.legal = False, ["fold", "call"]
+        price = 1900 / (face.pot + 1900)
+        original = bot.conditioned_equity
+        bot.conditioned_equity = lambda state: price - 0.03
+        try:
+            self.assertIsNone(player.top_three_action(face, bot.Fold(), dict(params, risk_budget="chip_ev")))
+            self.assertIsInstance(player.top_three_action(face, bot.Fold(), dict(params, risk_budget="aggressive")), bot.Call)
+        finally:
+            bot.conditioned_equity = original
+
 
 def synthetic():
     sizes = {"standard": [50, 75, 100], "boundary": [50, 51, 75, 100, 101],
