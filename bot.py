@@ -406,6 +406,12 @@ class MyBot(Bot):
         self.log_hand = None
         self.log_seat = None
         self.log_mode = "off"
+        # Decision-neutral accounting of the opt-in aggressive presets so the team
+        # can quantify how much chip EV a stack-in preset pays before adopting it
+        # (research-proposal-6: keep chip EV visible; record stack-in activity).
+        self.stack_in = Counter()
+        self.hands_seen = 0
+        self.jam_pending = False
 
     def on_hand_start(self, state):
         self.pending_shove_read = None
@@ -414,6 +420,8 @@ class MyBot(Bot):
         self.geometric_turn = False
         self.geometric_seat = None
         self.extra_call = 0
+        self.jam_pending = False
+        self.hands_seen = getattr(self, "hands_seen", 0) + 1
 
     def get_action(self, state):
         settings = getattr(state, "parameters", None) or {}
@@ -740,6 +748,7 @@ class MyBot(Bot):
         sacrifice = alt_ev - shove_ev
         allowance = TOP_THREE_RISK_BB.get(settings.get("risk_budget", "moderate"), 1.5) * blind
         min_reach = TOP_THREE_MIN_REACH.get(settings.get("hands_remaining", "many"), 0.22)
+        self.stack_in["candidates"] += 1
         if self.log_detail is not None:
             self.log_detail.update(reason="top_three_jam", bucket=bucket, eq=round(hand_equity, 3),
                                    fold=round(fold, 3), matched=matched, called_ev=round(called_ev, 1),
@@ -747,12 +756,18 @@ class MyBot(Bot):
                                    sacrifice=round(sacrifice, 1), reach=round(reach, 3),
                                    rank_gain=round(reach, 3), target=target)
         if reach < min_reach or sacrifice > allowance:
+            self.stack_in["rejected"] += 1
+            self.stack_in["chip_ev_saved"] += max(0, int(round(sacrifice - allowance)))
             if self.log_detail is not None:
                 self.log_detail["jam_gate"] = "reach" if reach < min_reach else "sacrifice"
             return None
 
         self.pending = None
         self.pending_shove_read = (team, arm, len(state.history), state.me, seat)
+        self.jam_pending = True
+        self.stack_in["attempts"] += 1
+        self.stack_in["matched_chips"] += matched
+        self.stack_in["chip_ev_paid"] += max(0, int(round(sacrifice)))
         if self.log_detail is not None:
             self.log_detail["jam_gate"] = "pass"
         return self.log_raise(state, jam_to)
@@ -1064,6 +1079,14 @@ class MyBot(Bot):
                 if response in ("call", "fold", "raise", "all_in"):
                     folds, count = self.shove_reads.get((team, arm), (0, 0))
                     self.shove_reads[team, arm] = (folds + (response == "fold"), count + 1)
+                    if self.jam_pending:
+                        self.stack_in["called" if response != "fold" else "uncalled"] += 1
+        self.jam_pending = False
+        # Periodic, decision-neutral summary of the aggressive presets' stack-in
+        # activity and the chip EV they paid, so the cost is visible before any
+        # adoption decision (research-proposal-6). No effect on play.
+        if self.log_mode != "off" and self.hands_seen % 10 == 0 and sum(self.stack_in.values()):
+            self.emit_log("stack_in_summary", hands=self.hands_seen, **dict(self.stack_in))
         self.record_public_steals(result)
         if self.pending_steal is not None:
             key, index, hero, villain, trial = self.pending_steal

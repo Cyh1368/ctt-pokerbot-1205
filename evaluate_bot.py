@@ -313,6 +313,30 @@ class RiverTests(unittest.TestCase):
         finally:
             bot.conditioned_equity = original
 
+    def test_stack_in_telemetry_is_decision_neutral(self):
+        player = bot.MyBot()
+        params = {"shove_policy": "top_three", "top_three_target": 1500, "risk_budget": "moderate",
+                  "hands_remaining": "some", "bot_logging": "off", "reference_policy": True,
+                  "calibrated_preflop": True, "street_range_weights": True}
+        short = self._tt_state("preflop", ["As", "Ks"], [], 1950, 1900, 50)
+        # A jam is counted but the chosen action is unchanged (still all-in).
+        action = player.top_three_action(short, bot.Fold(), params)
+        self.assertIsInstance(action, bot.Raise)
+        self.assertEqual(player.stack_in["attempts"], 1)
+        self.assertEqual(player.stack_in["candidates"], 1)
+        self.assertGreater(player.stack_in["matched_chips"], 0)
+        # Resolving the jam records the outcome, then clears the pending flag.
+        player.pending_shove_read = ("v", 0, 0, 0, 1)
+        player.jam_pending = True
+        player.on_hand_end({"history": [
+            {"seat": 0, "action": "all_in"}, {"seat": 1, "action": "call"}]})
+        self.assertEqual(player.stack_in["called"], 1)
+        self.assertFalse(player.jam_pending)
+        # Baseline (preset off) records no stack-in activity at all.
+        plain = bot.MyBot()
+        plain.get_action(self._tt_state("preflop", ["As", "Ks"], [], 1950, 1900, 50))
+        self.assertEqual(sum(plain.stack_in.values()), 0)
+
 
 def synthetic():
     sizes = {"standard": [50, 75, 100], "boundary": [50, 51, 75, 100, 101],
