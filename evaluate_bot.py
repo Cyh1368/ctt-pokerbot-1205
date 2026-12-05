@@ -406,6 +406,36 @@ class RiverTests(unittest.TestCase):
                      {"team_id": "v", "stack": 0, "bet": opp_committed, "committed": opp_committed, "folded": False, "all_in": True}],
             active_opponents=[1])
 
+    def test_contestable_call_keeps_dead_money_and_checks_matched_shoves(self):
+        player = bot.MyBot()
+        state = self._jam_call(["9s", "2h"], {})
+        state.players.append({"team_id": "folded", "committed": 150, "folded": True})
+        state.pot += 150
+        price, refund, pot = player._contestable_call(state)
+        self.assertEqual((refund, pot), (44945, 170388))
+        self.assertAlmostEqual(price, 84119 / 170388)
+
+        state.players[1]["committed"] = 85119
+        state.pot -= 44945
+        self.assertEqual(player._contestable_call(state)[1], 0)
+        with patch.object(bot, "conditioned_equity", return_value=0.35) as estimate:
+            result = player.matched_risk_guard(state, bot.Call(), {})
+        self.assertIsInstance(result, bot.Fold)
+        estimate.assert_called_once_with(state, stack_in="call")
+
+    def test_guard_downgrade_stays_inside_cap_and_clears_rejected_read(self):
+        player = bot.MyBot()
+        state = self._deep_open(["Ad", "9c"], {}, open_to=1800)
+        player.pending_shove_read = ("v", 1, 1, 0, 1)
+        with patch.object(bot, "conditioned_equity", return_value=0.45):
+            result = player.matched_risk_guard(state, bot.AllIn(), {"speculative_risk_bb": 50})
+            self.assertIsInstance(result, bot.Raise)
+            self.assertLessEqual(result.amount, 5000)
+            self.assertIsNone(player.pending_shove_read)
+            state.min_raise_to = 5200
+            self.assertIsInstance(player.matched_risk_guard(state, bot.AllIn(), {"speculative_risk_bb": 50}),
+                                  bot.Fold)
+
     def test_matched_risk_guard_caps_deep_shoves_and_reprices_calls(self):
         raw = {"strategy": "threshold", "shove_equity": 0.20, "bot_logging": "off", "shove_policy": "off"}
         # Raw 20% policy shoves any hand over 20% equity vs random at any depth.

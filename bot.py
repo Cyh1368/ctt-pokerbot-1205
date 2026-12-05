@@ -47,6 +47,14 @@ LIVE_PARAMETERS = {
         "type": "boolean", "label": "Universal matched-risk check on shoves and calls",
         "default": True,
     },
+    "speculative_risk_bb": {
+        "type": "integer", "label": "Maximum speculative exposure in big blinds",
+        "min": 25, "max": 200, "default": 100,
+    },
+    "speculative_stack_fraction": {
+        "type": "number", "label": "Maximum speculative fraction of a deep stack",
+        "min": 0.1, "max": 1.0, "default": 0.25,
+    },
     "geometric_value": {"type": "boolean", "default": False},
     "selective_steal": {"type": "boolean", "default": False},
     "calibrated_preflop": {"type": "boolean", "default": True},
@@ -381,7 +389,7 @@ def reference_preflop(state, count, own_bet, call_cost, trace=None):
     return Fold()
 
 
-def conditioned_equity(state):
+def conditioned_equity(state, stack_in=None):
     """Sample disjoint opponent holdings using public action and board weights."""
     active = [i for i, p in enumerate(state.players) if i != state.me
               and field(p, "team_id") is not None and not field(p, "folded", False)]
@@ -389,20 +397,34 @@ def conditioned_equity(state):
     street_actions = defaultdict(list)
     use_streets = (getattr(state, "parameters", None) or {}).get("street_range_weights", True)
     visible_cards = {"flop": 3, "turn": 4, "river": 5}
+    street_bets = Counter()
+    previous_street = None
+    running_pot = 0
     for action in state.history:
         seat = field(action, "seat")
         kind = field(action, "action")
+        street = field(action, "street")
+        if street != previous_street:
+            street_bets.clear()
+            previous_street = street
+        amount = field(action, "amount", 0) or 0
+        pot_before = field(action, "pot_before")
+        if pot_before is None:
+            pot_before = running_pot
+            if kind in ("raise", "bet", "all_in"):
+                amount = max(0, amount - street_bets[seat])
+        if kind in ("raise", "bet", "all_in", "call", "small_blind", "big_blind"):
+            street_bets[seat] += amount
+            running_pot = pot_before + amount
         if kind not in ("raise", "bet", "all_in", "call"):
             continue
-        street = field(action, "street")
         if street == "preflop":
             pressure[seat][0] += 2 if kind != "call" else 1
         else:
             pressure[seat][1] += 2 if kind != "call" else 1
             visible = visible_cards.get(street)
             if visible and visible <= len(state.board):
-                amount, pot = field(action, "amount"), field(action, "pot_before")
-                ratio = min(2, max(0, amount / pot)) if isinstance(amount, (int, float)) and pot else 0.65
+                ratio = min(2, max(0, amount / pot_before)) if amount and pot_before else 0.65
                 street_actions[seat].append((tuple(state.board[:visible]),
                                               (2 if kind != "call" else 1) * (0.5 + ratio)))
     deck = sorted(set(DECK).difference(state.hole, state.board))
@@ -417,6 +439,13 @@ def conditioned_equity(state):
             # Resample more aggressively after multiple bets or calls.
             for attempt in range(5):
                 cards = rng.sample(remaining, 2)
+                if stack_in and not state.board:
+                    # A player calling an oversized raise is selected more
+                    # strongly than a player initiating one.
+                    draws = 2 if stack_in == "call" else 3
+                    draws += int(preflop >= 4)
+                    cards = max((cards, *(rng.sample(remaining, 2) for _ in range(draws - 1))),
+                                key=starting_score)
                 start = starting_score(cards)
                 if use_streets:
                     penalty = sum(weight * max(0, 2 - rank_hand((*board, *cards))[0])
@@ -671,11 +700,10 @@ class MyBot(Bot):
         committed = field(own, "committed", 0)
         hero_call = min(getattr(state, "to_call", 0), state.my_stack)
         hero_total = committed + hero_call
-        opponents = [i for i, p in enumerate(state.players) if i != state.me
-                     and field(p, "team_id") is not None and not field(p, "folded", False)]
         contestable = hero_total + sum(
-            min(field(state.players[i], "committed", 0), hero_total) for i in opponents)
-        refund = max(0, (state.pot + hero_call) - contestable)
+            min(field(player, "committed", 0), hero_total)
+            for i, player in enumerate(state.players) if i != state.me)
+        refund = max(0, state.pot + hero_call - contestable)
         price = hero_call / max(1, contestable)
         return price, refund, contestable
 
@@ -690,7 +718,7 @@ class MyBot(Bot):
           smaller legal value raise or a fold. Premium value shoves and short or
           mid-stack jams pass through untouched.
         """
-        if not settings.get("matched_risk_guard", True):
+        if not settings.get("matched_risk_guard", True) or not isinstance(action, (Call, Raise, AllIn)):
             return action
         players = getattr(state, "players", None)
         blind = getattr(state, "big_blind", 0)
@@ -704,51 +732,66 @@ class MyBot(Bot):
         committed = field(own, "committed", 0)
         own_bet = field(own, "bet", 0)
 
-        # (A) Calling a bet: reprice against the contestable pot. Only the refund
-        # case (an opponent overbet beyond hero's coverage) differs from the
-        # displayed-pot price, so normal calls are unaffected.
-        if isinstance(action, Call) and getattr(state, "to_call", 0):
-            price, refund, contestable = self._contestable_call(state)
-            if refund <= 0:
+        call_cost = min(getattr(state, "to_call", 0), state.my_stack)
+        stack_start = state.my_stack + committed
+        cap_bb = settings.get("speculative_risk_bb", LIVE_PARAMETERS["speculative_risk_bb"]["default"])
+        fraction = settings.get("speculative_stack_fraction",
+                                LIVE_PARAMETERS["speculative_stack_fraction"]["default"])
+        cap = cap_bb * blind
+        if stack_start >= DEEP_GUARD_STRONG_BB * blind:
+            cap = min(cap, int(stack_start * fraction))
+
+        if isinstance(action, Call):
+            if not call_cost:
                 return action
-            hand_equity = (conditioned_equity(state) if len(opponents) == 1 else
-                           equity(state.hole, state.board, len(opponents), state.variant, iterations=200))
-            keep = hand_equity >= price + 0.04
+            price, refund, contestable = self._contestable_call(state)
+            facing_all_in = any(field(players[i], "all_in", False) for i in opponents)
+            if not refund and not facing_all_in and call_cost < 25 * blind:
+                return action
+            strength = conditioned_equity(state, stack_in="call")
+            # Requiring equity against all continuing opponents is conservative
+            # when some of the pot is contested by fewer players.
+            value_bar = DEEP_GUARD_STRONG_VALUE if committed + call_cost > cap else 0
+            keep = strength >= max(price + 0.04, value_bar)
             if self.log_detail is not None:
                 self.log_detail.update(guard="call", contestable=contestable, refund=refund,
-                                       price=round(price, 3), eq=round(hand_equity, 3),
+                                       price=round(price, 3), guard_eq=round(strength, 3), risk_cap=cap,
                                        guard_result="call" if keep else "fold")
             return action if keep else Fold()
 
-        # (B) All-in raise: cap deep speculative exposure, preserve premium value.
-        if isinstance(action, (Raise, AllIn)):
-            raise_to = state.max_raise_to if isinstance(action, AllIn) else getattr(action, "amount", 0)
-            hero_after = committed + max(0, raise_to - own_bet)
-            biggest = max((field(state.players[i], "committed", 0) + field(state.players[i], "stack", 0)
-                           for i in opponents), default=hero_after)
-            downside = min(hero_after, biggest)
-            depth = downside / max(1, blind)
-            if depth < DEEP_GUARD_BB:
-                return action
-            hand_equity = (conditioned_equity(state)
-                           if state.street != "preflop" and len(opponents) == 1 else
-                           equity(state.hole, state.board, len(opponents), state.variant, iterations=200))
-            bar = DEEP_GUARD_STRONG_VALUE if depth >= DEEP_GUARD_STRONG_BB else DEEP_GUARD_VALUE
+        raise_to = state.max_raise_to if isinstance(action, AllIn) else action.amount
+        hero_after = committed + max(0, raise_to - own_bet)
+        biggest = max(field(players[i], "committed", 0) + field(players[i], "stack", 0)
+                      for i in opponents)
+        downside = min(hero_after, biggest)
+        is_stack_in = (isinstance(action, AllIn) or raise_to == state.max_raise_to
+                       or hero_after >= biggest)
+        if downside < cap and (not is_stack_in or downside < 25 * blind):
+            return action
+        strength = conditioned_equity(state, stack_in="raise")
+        bar = DEEP_GUARD_STRONG_VALUE if downside >= DEEP_GUARD_STRONG_BB * blind else DEEP_GUARD_VALUE
+        if self.log_detail is not None:
+            self.log_detail.update(guard="raise", depth_bb=round(downside / blind, 1),
+                                   downside=downside, guard_eq=round(strength, 3), value_bar=bar,
+                                   risk_cap=cap)
+        if strength >= bar:
             if self.log_detail is not None:
-                self.log_detail.update(guard="shove", depth_bb=round(depth, 1), downside=downside,
-                                       eq=round(hand_equity, 3), value_bar=bar)
-            if hand_equity >= bar:
-                if self.log_detail is not None:
-                    self.log_detail["guard_result"] = "shove"
-                return action
-            if self.log_detail is not None:
-                self.log_detail["guard_result"] = "downgrade"
-            if hand_equity >= DEEP_GUARD_RAISE and state.can_raise:
-                call_cost = min(getattr(state, "to_call", 0), state.my_stack)
-                size = own_bet + call_cost + round(0.65 * (state.pot + call_cost))
-                return self.log_raise(state, size)
-            return Check() if state.can_check else Fold()
-        return action
+                self.log_detail["guard_result"] = "keep"
+            return action
+
+        # A rejected candidate must not train the original sizing arm.
+        self.pending = self.pending_shove_read = self.pending_steal = None
+        self.jam_pending = False
+        if self.log_detail is not None:
+            self.log_detail["guard_result"] = "downgrade"
+        fallback = min(raise_to - 1, own_bet + max(0, cap - committed),
+                       own_bet + call_cost + round(0.65 * (state.pot + call_cost)))
+        increment = field(getattr(state, "rules", {}), "chip_increment", 1)
+        fallback -= fallback % increment
+        if strength >= DEEP_GUARD_RAISE and state.can_raise and fallback >= state.min_raise_to:
+            return self.log_raise(state, fallback)
+        self.last_raise_to = None
+        return Check() if state.can_check else Fold()
 
     def prize_chase_action(self, state, action, settings):
         target = settings.get("top_three_target", LIVE_PARAMETERS["top_three_target"]["default"])
@@ -1154,7 +1197,7 @@ class MyBot(Bot):
             return Check() if state.can_check else Fold()
         own_bet = field(state.players[state.me], "bet", 0)
         call_cost = min(state.to_call, state.my_stack)
-        odds = call_cost / max(1, state.pot + call_cost)
+        odds = self._contestable_call(state)[0] if call_cost else 0
         reference = (getattr(state, "parameters", None) or {}).get("reference_policy", False)
         if reference and state.street == "preflop":
             if self.log_detail is not None:
