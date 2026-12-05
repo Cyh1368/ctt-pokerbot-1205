@@ -1,3 +1,7 @@
+from json import dumps
+from time import perf_counter
+from random import Random
+from fractions import Fraction
 from collections import Counter, defaultdict
 from itertools import combinations
 
@@ -6,8 +10,16 @@ from pokerbots.helpers import equity
 
 
 LIVE_PARAMETERS = {
+    "bot_logging": {
+        "type": "choice", "options": ["off", "compact", "debug"], "default": "compact",
+    },
+    "geometric_value": {"type": "boolean", "default": False},
+    "selective_steal": {"type": "boolean", "default": False},
+    "calibrated_preflop": {"type": "boolean", "default": True},
+    "street_range_weights": {"type": "boolean", "default": True},
+    "reference_policy": {"type": "boolean", "default": False},
     "river_policy": {
-        "type": "choice", "options": ["off", "standard", "boundary", "control"],
+        "type": "choice", "options": ["off", "standard", "boundary", "control", "range", "range_standard", "range_value"],
         "default": "off",
     },
     "scale_river_sizes": {"type": "boolean", "default": False},
@@ -39,6 +51,22 @@ def river_sizes(pot, minimum, maximum, increment=1, mode="boundary"):
             for fraction in (10, 14)
         )
     return sorted({size for size in sizes if 0 < size and minimum <= size <= maximum})
+
+
+def geometric_sizes(pot, effective, minimum, maximum, increment):
+    ratios = ((3, 4), (1, 1), (3, 2))
+    sizes = {round(Fraction(effective * denominator - numerator * pot,
+                            increment * (denominator + 2 * numerator))) * increment
+             for numerator, denominator in ratios}
+    return sorted(size for size in sizes if minimum <= size <= maximum and 0 < size < effective)
+
+
+def sizing_arm(size, pot, increment):
+    for threshold, denominator in (("half", 2), ("pot", 1)):
+        lower = pot // (denominator * increment) * increment
+        if size in (lower, lower + increment):
+            return threshold, size * denominator > pot
+    return Fraction(size, pot)
 
 
 def straight_high(ranks):
@@ -94,7 +122,7 @@ def river_class(hole, board):
     return outcome
 
 
-def choose_size(pot, sizes, hand_class, stats, prior_weight=1):
+def choose_size(pot, sizes, hand_class, stats, prior_weight=1, trace=None):
     best_size, best_ev = 0, 0.0
     for size in sorted(sizes):
         folds, observations, extra_value = stats.get(size, (0, 0, 0))
@@ -105,9 +133,179 @@ def choose_size(pot, sizes, hand_class, stats, prior_weight=1):
             ev = (1 - p_fold) * size + extra_value / denominator
         else:
             ev = p_fold * pot - (1 - p_fold) * size
+        if trace is not None:
+            trace.append([size, round(ev, 1), observations])
         if ev > best_ev:
             best_size, best_ev = size, ev
     return best_size
+
+
+def range_size(hole, board, pot, sizes, turn_actions, stats, prior_weight, value_only=False, trace=None, increment=1):
+    """Estimate incremental EV against a weighted range of river holdings."""
+    hero = rank_hand((*board, *hole))
+    remaining = sorted(set(DECK).difference(hole, board))
+    distribution = Counter(rank_hand((*board, *cards)) for cards in combinations(remaining, 2))
+    total = sum(distribution.values())
+    cumulative = 0
+    holdings = []
+    pressure = turn_actions.count("raise") + turn_actions.count("bet")
+    called = "call" in turn_actions
+    for rank, count in sorted(distribution.items()):
+        percentile = (cumulative + count / 2) / total
+        cumulative += count
+        weight = count * (0.35 + percentile) ** min(3, pressure + int(called))
+        showdown = (1 + (hero > rank) - (hero < rank)) / 2
+        holdings.append((percentile, weight, showdown))
+
+    weight_sum = sum(weight for _, weight, _ in holdings)
+    check_ev = sum(weight * showdown * pot for _, weight, showdown in holdings) / weight_sum
+    if trace is not None:
+        trace.append([0, round(check_ev, 1), 0])
+    unbeatable = hero > max(distribution)
+    never_loses = hero >= max(distribution)
+    if value_only and check_ev < 0.60 * pot:
+        return 0, int(unbeatable)
+    best_size, best_ev = 0, check_ev + 0.025 * pot
+    for size in sizes:
+        ratio = size / pot
+        key = Fraction(size, pot)
+        observed = stats.get(sizing_arm(size, pot, increment), stats.get(key, (0, 0, 0, 0)))
+        folds, observations, _, raises = (*observed, 0)[:4]
+        cutoff = 0.37 + 0.22 * min(1.25, ratio)
+        outcomes = []
+        for percentile, weight, showdown in holdings:
+            fold = min(0.97, max(0.03, 0.5 + 2.1 * (cutoff - percentile)))
+            outcomes.append((weight, showdown, fold, percentile))
+        model_fold = sum(weight * fold for weight, _, fold, _ in outcomes) / weight_sum
+        # Preserve the stronger calling range while shrinking observed fold rates.
+        strength = max(8, prior_weight)
+        fold_target = (folds + strength * model_fold) / (observations + strength)
+        shift = fold_target - model_fold
+        ev = 0.0
+        for weight, showdown, fold, percentile in outcomes:
+            fold = min(1, max(0, fold + shift))
+            prior_raise = 0.20 if percentile > 0.94 else 0.025
+            raise_probability = (raises + strength * prior_raise) / (observations - folds + strength)
+            call_ev = showdown * (pot + 2 * size) - size
+            raise_ev = call_ev if never_loses else -size
+            ev += weight * (fold * pot + (1 - fold) *
+                            ((1 - raise_probability) * call_ev + raise_probability * raise_ev))
+        ev /= weight_sum
+        if trace is not None:
+            trace.append([size, round(ev, 1), observations])
+        if ev > best_ev:
+            best_size, best_ev = size, ev
+    return best_size, int(unbeatable) if unbeatable else (2 if never_loses else 0)
+
+
+def starting_score(hole):
+    high, low = sorted((RANKS.index(card[0]) + 2 for card in hole), reverse=True)
+    if high == low:
+        return 9 + 0.60 * high
+    return high * 0.65 + low * 0.30 + (hole[0][1] == hole[1][1]) * 1.5 - min(3, high-low) * 0.45
+
+
+def reference_preflop(state, count, own_bet, call_cost, trace=None):
+    blind = state.big_blind
+    first = state.button if len(state.players) == 2 else state.button + 3
+    behind = sum(
+        (i - first) % len(state.players) > (state.me - first) % len(state.players)
+        for i, player in enumerate(state.players)
+        if i != state.me and field(player, "team_id") is not None
+        and not field(player, "folded", False) and not field(player, "all_in", False)
+    )
+    raises = sum(field(a, "street") == "preflop" and field(a, "action") in ("raise", "bet", "all_in")
+                 for a in state.history)
+    effective = min(state.my_stack, max(
+        (field(p, "stack", 0) + field(p, "bet", 0) for i, p in enumerate(state.players)
+         if i != state.me and not field(p, "folded", False)), default=0))
+    score = starting_score(state.hole)
+    limit = 12 + 0.42 * behind + min(2, raises) * 1.25 + (effective < 15 * blind) * 0.75
+    if raises:
+        limit += min(2, max(0, call_cost / blind - 2) * 0.20)
+    settings = getattr(state, "parameters", None) or {}
+    bb = (state.button + (1 if len(state.players) == 2 else 2)) % len(state.players)
+    discount = 1.5 if raises else 2.0
+    discount += 0.5 if count > 1 and effective >= 20 * blind else 0
+    if settings.get("calibrated_preflop", True) and state.me == bb and raises == 1:
+        # Fixed score buckets calibrated on the 1,326 equally weighted combinations.
+        price = call_cost / blind
+        odds = call_cost / max(1, state.pot + call_cost)
+        defend = 7.2 + 1.15 * min(4, max(0, price - 1)) + 6 * max(0, odds - 0.25)
+        defend += 0.45 * behind + 0.75 * (effective < 12 * blind)
+        limit = max(12.05, defend + 2.0)
+        discount = limit - defend
+        if trace is not None:
+            trace.update(defend=round(defend, 2), reraise=round(limit, 2))
+    if state.can_raise and score >= limit:
+        target = (own_bet + call_cost + round(state.current_bet * 2)
+                  if raises else round(2.5 * blind + max(0, state.pot - 1.5 * blind) * 0.65))
+        target = min(state.max_raise_to, max(state.min_raise_to, target))
+        if trace is not None:
+            trace["to"] = target
+        return Raise(target)
+    if state.can_check:
+        return Check()
+    if "call" in state.legal and score >= limit - discount:
+        return Call()
+    return Fold()
+
+
+def conditioned_equity(state):
+    """Sample disjoint opponent holdings using public action and board weights."""
+    active = [i for i, p in enumerate(state.players) if i != state.me
+              and field(p, "team_id") is not None and not field(p, "folded", False)]
+    pressure = defaultdict(lambda: [0, 0])
+    street_actions = defaultdict(list)
+    use_streets = (getattr(state, "parameters", None) or {}).get("street_range_weights", True)
+    visible_cards = {"flop": 3, "turn": 4, "river": 5}
+    for action in state.history:
+        seat = field(action, "seat")
+        kind = field(action, "action")
+        if kind not in ("raise", "bet", "all_in", "call"):
+            continue
+        street = field(action, "street")
+        if street == "preflop":
+            pressure[seat][0] += 2 if kind != "call" else 1
+        else:
+            pressure[seat][1] += 2 if kind != "call" else 1
+            visible = visible_cards.get(street)
+            if visible and visible <= len(state.board):
+                amount, pot = field(action, "amount"), field(action, "pot_before")
+                ratio = min(2, max(0, amount / pot)) if isinstance(amount, (int, float)) and pot else 0.65
+                street_actions[seat].append((tuple(state.board[:visible]),
+                                              (2 if kind != "call" else 1) * (0.5 + ratio)))
+    deck = sorted(set(DECK).difference(state.hole, state.board))
+    rng = Random("".join((*state.hole, *state.board)))
+    missing = 5 - len(state.board)
+    share = 0
+    for _ in range(64):
+        remaining = deck.copy()
+        holdings = []
+        for seat in active:
+            preflop, postflop = pressure[seat]
+            # Resample more aggressively after multiple bets or calls.
+            for attempt in range(5):
+                cards = rng.sample(remaining, 2)
+                start = starting_score(cards)
+                if use_streets:
+                    penalty = sum(weight * max(0, 2 - rank_hand((*board, *cards))[0])
+                                  for board, weight in street_actions[seat])
+                else:
+                    made = rank_hand((*state.board, *cards))[0] if postflop else 0
+                    penalty = postflop * max(0, 2 - made)
+                weight = 1 / (1 + 0.10 * preflop * max(0, 14 - start) + 0.45 * penalty)
+                if rng.random() <= weight or attempt == 4:
+                    break
+            holdings.append(cards)
+            for card in cards:
+                remaining.remove(card)
+        board = (*state.board, *rng.sample(remaining, missing))
+        hero = rank_hand((*state.hole, *board))
+        opponents = [rank_hand((*cards, *board)) for cards in holdings]
+        if opponents and hero >= max(opponents):
+            share += 1 / (1 + opponents.count(hero))
+    return share / 64
 
 
 class MyBot(Bot):
@@ -116,51 +314,229 @@ class MyBot(Bot):
 
     def on_round_start(self, info):
         self.reads = {}
+        self.steal_reads = defaultdict(Counter)
+        self.steal_spent = 0
         self.pending = None
+        self.pending_steal = None
+        self.geometric_turn = False
         self.extra_call = 0
+        self.log_detail = None
+        self.log_hand = None
+        self.log_seat = None
+        self.log_mode = "off"
 
     def on_hand_start(self, state):
         self.pending = None
+        self.pending_steal = None
+        self.geometric_turn = False
         self.extra_call = 0
 
     def get_action(self, state):
         settings = getattr(state, "parameters", None) or {}
         mode = settings.get("river_policy", "off")
-        if mode != "off":
-            action = self.river_action(state, mode, settings)
-            if action is not None:
-                return action
-        return self.baseline(state)
+        logging = settings.get("bot_logging", "compact")
+        start = perf_counter()
+        self.last_raise_to = None
+        self.log_detail = {} if logging != "off" else None
+        self.log_hand = getattr(state, "hand_number", None)
+        self.log_mode = logging
+        self.log_seat = state.me
+        try:
+            action = self.river_action(state, mode, settings) if mode != "off" else None
+            policy = mode if action is not None else "reference" if settings.get("reference_policy") else "baseline"
+            if action is None and settings.get("geometric_value"):
+                action = self.geometric_action(state)
+                if action is not None:
+                    policy = "geometric_value"
+            if action is None:
+                action = self.baseline(state)
+                if settings.get("selective_steal"):
+                    action = self.steal_action(state, action)
+        except Exception as error:
+            if logging != "off":
+                self.emit_log("error", street=state.street, error=type(error).__name__)
+            raise
+        if logging != "off":
+            name = type(action).__name__.lower()
+            record = dict(
+                street=state.street, seat=state.me, seq=len(getattr(state, "history", ())),
+                pot=state.pot, due=getattr(state, "to_call", None),
+                action=name, policy=policy, ms=round((perf_counter() - start) * 1000, 2),
+                **self.log_detail,
+            )
+            if logging == "debug":
+                record.update(hole=state.hole, board=state.board,
+                              stack=getattr(state, "my_stack", None),
+                              bounds=[getattr(state, "min_raise_to", None), getattr(state, "max_raise_to", None)],
+                              position=getattr(state, "position", None), mode=mode)
+            self.emit_log("decision", **record)
+        return action
+
+    def geometric_action(self, state):
+        if state.street not in ("turn", "river") or not state.can_check or not state.can_raise:
+            return None
+        if state.street == "river" and not self.geometric_turn:
+            return None
+        active = [i for i, p in enumerate(state.players) if i != state.me
+                  and field(p, "team_id") is not None and not field(p, "folded", False)]
+        if len(active) != 1:
+            return None
+        seat = active[0]
+        order = lambda i: (i - state.button - 1) % len(state.players)
+        if order(state.me) <= order(seat) or not state.history:
+            return None
+        last = state.history[-1]
+        if (field(last, "action") != "check" or field(last, "street") != state.street
+                or field(last, "seat") != seat):
+            return None
+        if state.street == "turn" and any(field(a, "action") in ("raise", "bet", "all_in")
+                                           for a in state.history if field(a, "street") == "flop"):
+            return None
+        effective = min(state.my_stack, field(state.players[seat], "stack", 0))
+        own_bet = field(state.players[state.me], "bet", 0)
+        ceiling = min(effective, state.max_raise_to - own_bet)
+        floor = state.min_raise_to - own_bet
+        strength = conditioned_equity(state)
+        if state.street == "river":
+            if strength < 0.88 or not floor <= ceiling <= 1.5 * state.pot:
+                return Check()
+            size = ceiling
+        else:
+            increment = field(state.rules, "chip_increment", 1)
+            sizes = geometric_sizes(state.pot, effective, floor, ceiling, increment)
+            if strength < 0.82 or not sizes:
+                return None
+            size = min(sizes, key=lambda bet: abs(bet - 0.65 * state.pot))
+            self.geometric_turn = True
+            if self.log_detail is not None:
+                self.log_detail["arms"] = sizes
+        if self.log_detail is not None:
+            self.log_detail["eq"] = round(strength, 3)
+        return self.log_raise(state, own_bet + size)
+
+    def steal_action(self, state, action):
+        if state.street != "preflop" or not state.can_raise:
+            return action
+        blind = state.big_blind
+        if state.current_bet != blind or state.min_raise_to != 2 * blind:
+            return action
+        if state.pot != 1.5 * blind:
+            return action
+        seats = len(state.players)
+        sb = state.button if seats == 2 else (state.button + 1) % seats
+        bb = (sb + 1) % seats
+        opponent = state.players[bb]
+        if state.me != sb or len(state.active_opponents) != 1 or field(opponent, "folded", False):
+            return action
+        own = field(state.players[sb], "bet", 0)
+        risk = state.min_raise_to - own
+        effective = min(state.my_stack + own, field(opponent, "stack", 0) + blind)
+        bucket = "short" if effective < 25 * blind else "deep"
+        key = (field(opponent, "team_id"), bucket)
+        if key[0] is None or effective < 10 * blind:
+            return action
+        counts = self.steal_reads[key]
+        observations = sum(counts.values())
+        # Beta(2, 2) shrinkage and a conservative normal lower bound.
+        estimate = (counts["fold"] + 2) / (observations + 4)
+        lower = estimate - 1.96 * (estimate * (1-estimate) / (observations + 5)) ** 0.5
+        trial = (isinstance(action, Fold) and observations >= 8
+                 and lower > risk / (state.pot + risk) + 0.05
+                 and self.steal_spent + risk <= 15 * blind
+                 and self.pending_steal is None)
+        if trial:
+            self.steal_spent += risk
+            action = self.log_raise(state, state.min_raise_to)
+            if self.log_detail is not None:
+                self.log_detail.update(reason="selective_steal", fold_lower=round(lower, 3), n=observations)
+        if trial or (isinstance(action, Raise) and self.last_raise_to == state.min_raise_to):
+            self.pending_steal = (key, len(state.history), sb, bb, trial)
+        return action
+
+    def emit_log(self, event, **fields):
+        print(dumps({"event": event, "hand": self.log_hand, **fields}, separators=(",", ":"), default=str))
 
     def baseline(self, state):
         if self.pending is not None and state.street == "river" and state.to_call:
-            if self.pending[2] == 1 and "call" in state.legal:
+            if self.log_detail is not None:
+                self.log_detail["reason"] = "facing_river_raise"
+            if "call" in state.legal and self.pending[2] in (1, 2):
                 self.extra_call = min(state.to_call, state.my_stack)
+                return Call()
+            return Fold()
+
+        if self.pending_steal is not None and self.pending_steal[3]:
+            if state.can_check:
+                return Check()
+            if state.street == "preflop":
+                return Fold()
+            price = min(state.to_call, state.my_stack)
+            required = price / (state.pot + price)
+            if "call" in state.legal and conditioned_equity(state) >= max(0.65, required + 0.12):
                 return Call()
             return Fold()
 
         n_opponents = len(state.active_opponents)
         if not n_opponents:
             return Check() if state.can_check else Fold()
-        strength = equity(state.hole, state.board, n_opponents, state.variant, iterations=500)
         own_bet = field(state.players[state.me], "bet", 0)
         call_cost = min(state.to_call, state.my_stack)
         odds = call_cost / max(1, state.pot + call_cost)
+        reference = (getattr(state, "parameters", None) or {}).get("reference_policy", False)
+        if reference and state.street == "preflop":
+            if self.log_detail is not None:
+                self.log_detail["score"] = round(starting_score(state.hole), 2)
+            preflop_trace = {}
+            action = reference_preflop(state, n_opponents, own_bet, call_cost, preflop_trace)
+            self.last_raise_to = preflop_trace.get("to")
+            if self.log_detail is not None:
+                self.log_detail.update(preflop_trace)
+            return action
+        strength = (conditioned_equity(state) if reference else
+                    equity(state.hole, state.board, n_opponents, state.variant, iterations=500))
+        if self.log_detail is not None:
+            self.log_detail.update(eq=round(strength, 3), odds=round(odds, 3), opponents=n_opponents)
+        if reference:
+            threshold = 0.62 if n_opponents == 1 else 0.54
+            if state.to_call:
+                threshold += 0.11
+            if state.can_raise and strength >= threshold:
+                fraction = 0.55 if n_opponents == 1 else 0.70
+                target = own_bet + call_cost + round(fraction * (state.pot + call_cost))
+                return self.log_raise(state, target)
+            if state.can_check:
+                return Check()
+            margin = 0.03 if n_opponents == 1 else 0.07
+            return Call() if "call" in state.legal and strength >= odds + margin else Fold()
+
         if state.can_raise and strength >= max(0.48, 1 / (n_opponents + 1) + 0.20):
             size = max(state.big_blind, round(0.65 * (state.pot + call_cost)))
             target = own_bet + call_cost + size
-            return Raise(min(state.max_raise_to, max(state.min_raise_to, target)))
+            return self.log_raise(state, target)
         if state.can_check:
             return Check()
         if "call" in state.legal and strength >= odds + (0.08 if state.street == "preflop" else 0.04):
             return Call()
         return Fold()
 
+    def log_raise(self, state, target):
+        target = min(state.max_raise_to, max(state.min_raise_to, target))
+        self.last_raise_to = target
+        if self.log_detail is not None:
+            self.log_detail["to"] = target
+        return Raise(target)
+
     def river_action(self, state, mode, settings):
-        if (state.street != "river" or not state.can_check or not state.can_raise
-                or state.current_bet or len(state.board) != 5 or len(state.hole) != 2
+        if state.street != "river":
+            return None
+        if self.log_detail is not None and self.log_mode == "debug":
+            self.log_detail["river_gate"] = "shape_or_scaling"
+        if (not state.can_check or not state.can_raise or state.current_bet
+                or len(state.board) != 5 or len(state.hole) != 2
                 or (state.pot != 100 and not settings.get("scale_river_sizes", False))):
             return None
+        if self.log_mode == "debug":
+            self.log_detail["river_gate"] = "players_or_line"
         active = [(seat, player) for seat, player in enumerate(state.players)
                   if player is not None and not field(player, "folded", False)
                   and field(player, "team_id") is not None and seat != state.me]
@@ -180,32 +556,71 @@ class MyBot(Bot):
         if field(river[-1], "seat") != seat:
             return None
 
+        range_mode = mode in ("range", "range_standard", "range_value")
         own_bet = field(state.players[state.me], "bet", 0)
+        increment = field(state.rules, "chip_increment", 1)
         sizes = river_sizes(
             state.pot, state.min_raise_to - own_bet,
             min(state.max_raise_to - own_bet, field(opponent, "stack", 0)),
-            field(state.rules, "chip_increment", 1), mode,
+            increment,
+            {"range": "boundary", "range_standard": "standard", "range_value": "standard"}.get(mode, mode),
         )
         if not sizes:
-            return None
-        hand_class = river_class(state.hole, state.board)
-        if not hand_class:
+            if self.log_mode == "debug":
+                self.log_detail["river_gate"] = "no_legal_sizes"
             return None
         opponent_id = field(opponent, "team_id")
         turn_line = tuple(
             ("hero" if field(action, "seat") == state.me else "other", field(action, "action"))
             for action in history if field(action, "street") == "turn"
         )
-        context = (opponent_id, state.pot, hand_class, turn_line)
-        size = choose_size(state.pot, sizes, hand_class, self.reads.get(context, {}),
-                           settings.get("river_prior_weight", 1))
+        prior = settings.get("river_prior_weight", 1)
+        trace = [] if getattr(self, "log_mode", "off") == "debug" else None
+        if trace is not None:
+            self.log_detail.update(arms=sizes, ev=trace, opponent=opponent_id, river_gate="evaluated")
+        if range_mode:
+            opponent_turn = tuple(field(action, "action") for action in history
+                                  if field(action, "street") == "turn" and field(action, "seat") == seat)
+            context = (opponent_id, "range", opponent_turn)
+            size, hand_class = range_size(state.hole, state.board, state.pot, sizes,
+                                          opponent_turn, self.reads.get(context, {}), prior,
+                                          value_only=mode == "range_value", trace=trace, increment=increment)
+            arm = sizing_arm(size, state.pot, increment)
+        else:
+            hand_class = river_class(state.hole, state.board)
+            if not hand_class:
+                if trace is not None:
+                    self.log_detail["river_gate"] = "mixed_hand"
+                return None
+            context = (opponent_id, state.pot, hand_class, turn_line)
+            size = choose_size(state.pot, sizes, hand_class, self.reads.get(context, {}), prior, trace)
+            arm = size
         if not size:
             return Check()
-        self.pending = (context, size, hand_class, len(history), seat, state.me)
-        return Raise(own_bet + size)
+        self.pending = (context, arm, hand_class, len(history), seat, state.me)
+        return self.log_raise(state, own_bet + size)
 
     def on_hand_end(self, result):
+        if self.pending_steal is not None:
+            key, index, hero, villain, trial = self.pending_steal
+            self.pending_steal = None
+            actions = (field(result, "history", ()) or ())[index:index+2]
+            if (len(actions) == 2 and field(actions[0], "seat") == hero
+                    and field(actions[0], "action") in ("raise", "bet")
+                    and field(actions[1], "seat") == villain
+                    and not any(field(action, "coerced", False) for action in actions)):
+                response = field(actions[1], "action")
+                if response in ("fold", "call", "raise", "all_in"):
+                    self.steal_reads[key][response] += 1
+                    if self.log_mode != "off":
+                        self.emit_log("steal_response", opponent=key[0], response=response, trial=trial)
         pending, self.pending = self.pending, None
+        if self.log_mode != "off":
+            history = field(result, "history", ()) or ()
+            coerced = [i for i, action in enumerate(history)
+                       if field(action, "coerced", False) and field(action, "seat") == self.log_seat]
+            if coerced:
+                self.emit_log("coerced", seq=coerced)
         if pending is None:
             return
         context, size, hand_class, start, seat, hero = pending
@@ -218,6 +633,9 @@ class MyBot(Bot):
         action = field(response, "action")
         if action not in ("fold", "call", "raise", "all_in") or field(response, "coerced", False):
             return
+        if self.log_mode != "off":
+            self.emit_log("river_response", opponent=context[0], arm=str(size), response=action,
+                          extra_call=self.extra_call)
         extra = 0
         if hand_class == 1 and action in ("raise", "all_in"):
             call = next((action for action in actions[2:] if field(action, "seat") == hero), None)
@@ -226,5 +644,10 @@ class MyBot(Bot):
                 # actual call cost captured in get_action instead.
                 extra = self.extra_call
         stats = self.reads.setdefault(context, {})
-        folds, observations, extra_value = stats.get(size, (0, 0, 0))
-        stats[size] = (folds + (action == "fold"), observations + 1, extra_value + extra)
+        if context[1:2] == ("range",):
+            folds, observations, extra_value, raises = stats.get(size, (0, 0, 0, 0))
+            stats[size] = (folds + (action == "fold"), observations + 1,
+                           extra_value + extra, raises + (action in ("raise", "all_in")))
+        else:
+            folds, observations, extra_value = stats.get(size, (0, 0, 0))
+            stats[size] = (folds + (action == "fold"), observations + 1, extra_value + extra)

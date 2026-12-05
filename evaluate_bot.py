@@ -1,4 +1,7 @@
 """Standalone heads-up proxy and synthetic controls. Run with python3 evaluate_bot.py."""
+from contextlib import redirect_stdout
+import io
+import json
 import random
 import statistics
 import sys
@@ -33,11 +36,13 @@ def proxy_equity(hole, board, n_opponents, variant, iterations):
     rng = random.Random("".join((*hole, *board)))
     wins = 0
     for _ in range(32):
-        draw = rng.sample(deck, 7 - len(board))
-        community = (*board, *draw[2:])
+        draw = rng.sample(deck, 2 * n_opponents + 5 - len(board))
+        community = (*board, *draw[2 * n_opponents:])
         hero = bot.rank_hand((*hole, *community))
-        other = bot.rank_hand((*draw[:2], *community))
-        wins += (hero > other) + 0.5 * (hero == other)
+        others = [bot.rank_hand((*draw[i:i+2], *community))
+                  for i in range(0, 2 * n_opponents, 2)]
+        if hero >= max(others):
+            wins += 1 / (1 + others.count(hero))
     return wins / 32
 
 
@@ -64,14 +69,76 @@ class RiverTests(unittest.TestCase):
             players=[{"team_id": "hero", "stack": 200}, {"team_id": "villain", "stack": 200}],
             me=0, button=0, min_raise_to=1, max_raise_to=200, rules={},
             history=[{"street": "river", "action": "check", "seat": 1}],
-            parameters={"river_policy": "boundary"},
+            hand_number=42, parameters={"river_policy": "boundary", "bot_logging": "debug"},
         )
-        self.assertEqual(player.get_action(state).amount, 101)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(player.get_action(state).amount, 101)
+            player.on_hand_end({"history": [
+                *state.history, {"seat": 0, "action": "raise"}, {"seat": 1, "action": "fold"},
+            ]})
+        decision, response = map(json.loads, output.getvalue().splitlines())
+        self.assertEqual((decision["hand"], decision["to"], decision["arms"][-1]), (42, 101, 101))
+        self.assertEqual((response["hand"], response["response"]), (42, "fold"))
+        state.parameters["bot_logging"] = "off"
         state.button = 1
         with patch.object(player, "baseline", return_value="fallback"):
             self.assertEqual(player.get_action(state), "fallback")
             state.button, state.pot = 0, 200
             self.assertEqual(player.get_action(state), "fallback")
+
+    def test_range_policy_values_unbeatable_and_checks_board_tie(self):
+        size, unbeatable = bot.range_size(
+            ["As", "Ks"], ["Qs", "Js", "Ts", "2d", "3h"], 200,
+            [100, 150, 200], (), {}, 1,
+        )
+        self.assertIn(size, (100, 150, 200))
+        self.assertEqual(unbeatable, 1)
+        size, unbeatable = bot.range_size(
+            ["2d", "3h"], ["As", "Ks", "Qs", "Js", "Ts"], 200,
+            [100, 150, 200], (), {0.5: (100, 100, 0)}, 1,
+        )
+        self.assertEqual((size, unbeatable), (100, 2))
+
+    def test_steal_requires_team_specific_reads_and_respects_budget(self):
+        player = bot.MyBot()
+        state = types.SimpleNamespace(
+            street="preflop", can_raise=True, big_blind=100, current_bet=100,
+            min_raise_to=200, max_raise_to=10000, pot=150, button=0, me=0,
+            my_stack=9950, history=[],
+            players=[{"bet": 50}, {"team_id": "bb", "stack": 9900}],
+            active_opponents=[1],
+        )
+        self.assertIsInstance(player.steal_action(state, bot.Fold()), bot.Fold)
+        player.steal_reads[("bb", "deep")]["fold"] = 16
+        self.assertEqual(player.steal_action(state, bot.Fold()).amount, 200)
+        player.on_hand_end({"history": [
+            {"seat": 0, "action": "raise"}, {"seat": 1, "action": "call"},
+        ]})
+        self.assertEqual(player.steal_reads[("bb", "deep")]["call"], 1)
+        player.steal_spent = 1500
+        self.assertIsInstance(player.steal_action(state, bot.Fold()), bot.Fold)
+
+    def test_geometric_sizes_leave_legal_river_targets(self):
+        self.assertEqual(bot.geometric_sizes(1000, 2500, 100, 2500, 5), [250, 500, 700])
+        self.assertEqual(bot.geometric_sizes(1000, 300, 100, 300, 5), [])
+
+    def test_blind_calibration_and_pooled_arms(self):
+        small = blind_sweep(200, True)
+        large = blind_sweep(600, True)
+        self.assertEqual(sum(small.values()), 1326)
+        self.assertLess(small["fold"], 663)
+        self.assertLess(small["fold"], large["fold"])
+        self.assertEqual(bot.sizing_arm(201, 400, 1), bot.sizing_arm(301, 600, 1))
+        self.assertNotEqual(bot.sizing_arm(2000, 4000, 1), bot.sizing_arm(2001, 4000, 1))
+
+    def test_distinct_boundary_reads_and_guaranteed_chop_continuation(self):
+        self.assertNotEqual(bot.Fraction(2000, 4000), bot.Fraction(2001, 4000))
+        player = bot.MyBot()
+        player.pending = (("villain", "range", ()), bot.Fraction(1, 2), 2, 0, 1, 0)
+        state = types.SimpleNamespace(street="river", to_call=300, my_stack=200, legal=["call"])
+        self.assertIsInstance(player.baseline(state), bot.Call)
+        self.assertEqual(player.extra_call, 200)
 
     def test_responses_and_isolation(self):
         player = bot.MyBot()
@@ -110,6 +177,31 @@ def synthetic():
               "boundary-control", interval(a-b for a, b in zip(scores["boundary"], scores["control"])))
 
 
+def boundary_controls():
+    """Compare immediate threshold neighbors against an equal-risk placebo."""
+    for threshold in (50, 63, 75, 87, 100):
+        for jump in (0, 0.25):
+            differences = []
+            for seed in range(120):
+                rng = random.Random(177000 + seed)
+                arms = ((threshold, threshold + 1), (threshold - 8, threshold + 1))
+                counts = [{}, {}]
+                scores = [0, 0]
+                for _ in range(160):
+                    draw, value = rng.random(), rng.random() < 0.5
+                    for i, grid in enumerate(arms):
+                        size = bot.choose_size(100, grid, 1 if value else -1, counts[i])
+                        if not size:
+                            continue
+                        folded = draw < 0.27 + 0.002 * (size - 50) + jump * (size > threshold)
+                        folds, n, _ = counts[i].get(size, (0, 0, 0))
+                        counts[i][size] = (folds + folded, n + 1, 0)
+                        scores[i] += (0 if folded else size) if value else (100 if folded else -size)
+                differences.append((scores[0] - scores[1]) / 160)
+            print("threshold", threshold, "jump", jump, "adjacent minus equal-risk placebo",
+                  interval(differences))
+
+
 def interval(values):
     values = list(values)
     return tuple(round(x, 3) for x in (
@@ -134,9 +226,15 @@ class PassiveOpponent(ThresholdOpponent):
         return bot.Check() if state.can_check else bot.Call()
 
 
+class CallingStation(PassiveOpponent):
+    def baseline(self, state):
+        return bot.Check() if state.can_check else bot.Call()
+
+
 def play(players, modes, deals, hero_seat):
-    stacks = [10000, 10000]
-    rebuys = [0, 0]
+    seats = len(players)
+    stacks = [10000] * seats
+    rebuys = [0] * seats
     totals = Counter()
     for hand, cards in enumerate(deals):
         for seat, stack in enumerate(stacks):
@@ -145,7 +243,9 @@ def play(players, modes, deals, hero_seat):
                 rebuys[seat] += 1
         if min(stacks) == 0:
             break
-        button = hand % 2
+        button = hand % seats
+        small_blind = button if seats == 2 else (button + 1) % seats
+        big_blind = (small_blind + 1) % seats
         players_state = [types.SimpleNamespace(team_id=str(seat), stack=stack, bet=0,
                          committed=0, folded=False, all_in=False) for seat, stack in enumerate(stacks)]
         history = []
@@ -160,36 +260,47 @@ def play(players, modes, deals, hero_seat):
             player.committed += amount
             player.all_in = player.stack == 0
 
-        commit(button, min(50, stacks[button]))
-        commit(1-button, min(100, stacks[1-button]))
+        commit(small_blind, min(50, stacks[small_blind]))
+        commit(big_blind, min(100, stacks[big_blind]))
         for street, visible in zip(("preflop", "flop", "turn", "river"), (0, 3, 4, 5)):
             if street != "preflop":
                 for player in players_state:
                     player.bet = 0
-            seat = button if street == "preflop" else 1-button
-            last_raise, remaining = 100, 2
+            seat = ((big_blind if street == "preflop" else button) + 1) % seats
+            last_raise = 100
+            remaining = {i for i, p in enumerate(players_state) if not p.folded and not p.all_in}
             while remaining:
-                player, other = players_state[seat], players_state[1-seat]
-                current = max(player.bet, other.bet)
-                due = current - player.bet
-                if player.all_in or (other.all_in and not due):
-                    remaining -= 1
-                    seat = 1-seat
+                player = players_state[seat]
+                opponents = [p for i, p in enumerate(players_state) if i != seat and not p.folded]
+                if not opponents:
+                    break
+                current = max(p.bet for p in players_state)
+                due = max(0, current - player.bet)
+                if seat not in remaining or (all(p.all_in for p in opponents) and not due):
+                    remaining.discard(seat)
+                    seat = (seat + 1) % seats
                     continue
-                maximum = min(player.bet + player.stack, other.bet + other.stack)
+                maximum = min(player.bet + player.stack, max(p.bet + p.stack for p in opponents))
                 minimum = current + last_raise
-                can_raise = maximum >= minimum and not other.all_in
+                can_raise = maximum >= minimum and any(not p.all_in for p in opponents)
                 legal = ["check"] if due == 0 else ["call", "fold"]
                 if can_raise:
                     legal.append("raise")
                 state = types.SimpleNamespace(
-                    hole=cards[seat*2:seat*2+2], board=cards[4:4+visible], street=street,
+                    hole=cards[seat*2:seat*2+2], board=cards[2*seats:2*seats+visible], street=street,
                     variant="holdem", rules={}, me=seat, button=button, players=players_state,
                     pot=sum(p.committed for p in players_state), current_bet=current,
                     to_call=due, min_raise_to=minimum, max_raise_to=maximum, legal=legal,
                     can_check=due == 0, can_raise=can_raise, history=history,
-                    my_stack=player.stack, active_opponents=[other], big_blind=100,
-                    parameters={"river_policy": modes[seat], "scale_river_sizes": True})
+                    my_stack=player.stack, active_opponents=opponents, big_blind=100,
+                    parameters={"bot_logging": "off",
+                                "river_policy": "off" if modes[seat].startswith("reference") else modes[seat],
+                                "reference_policy": modes[seat].startswith("reference"),
+                                "geometric_value": modes[seat] == "reference_geometric",
+                                "selective_steal": modes[seat] == "reference_steal",
+                                "calibrated_preflop": modes[seat] not in ("reference_old", "reference_post"),
+                                "street_range_weights": modes[seat] not in ("reference_old", "reference_pre"),
+                                "scale_river_sizes": True})
                 start = perf_counter()
                 action = players[seat].get_action(state)
                 elapsed = perf_counter() - start
@@ -197,83 +308,147 @@ def play(players, modes, deals, hero_seat):
                 assert name in legal and (name != "raise" or minimum <= action.amount <= maximum)
                 if seat == hero_seat:
                     totals["decisions"] += 1
+                    if name == "raise" and players[seat].geometric_turn:
+                        if street in ("turn", "river"):
+                            totals[f"geometric_{street}_bets"] += 1
+                    if (name == "raise" and players[seat].pending_steal
+                            and players[seat].pending_steal[1] == len(history)):
+                        totals["steal_trials" if players[seat].pending_steal[3] else "steal_observations"] += 1
                     totals["max_ms"] = max(totals["max_ms"], elapsed * 1000)
                     if players[seat].pending and name == "raise":
                         totals["overlay_bets"] += 1
-                        overlay = (state.pot, players[seat].pending[2],
-                                   player.committed, other.committed)
+                        opponent_seat = players[seat].pending[4]
+                        overlay = (state.pot, player.committed, opponent_seat)
                         totals[f"size_{action.amount/state.pot:.2f}"] += 1
                 elif street == "river" and players[hero_seat].pending:
                     totals[f"response_{name}"] += 1
-                history.append(dict(street=street, seat=seat, action=name))
-                remaining -= 1
+                history.append(dict(street=street, seat=seat, action=name,
+                                    amount=action.amount - player.bet if name == "raise" else min(due, player.stack),
+                                    pot_before=state.pot))
+                remaining.remove(seat)
                 if name == "fold":
                     player.folded = True
-                    break
                 if name == "call":
                     commit(seat, min(due, player.stack))
                 if name == "raise":
                     commit(seat, action.amount - player.bet)
                     last_raise = action.amount - current
-                    remaining = 1
-                seat = 1-seat
-            if any(p.folded for p in players_state):
+                    remaining = {i for i, p in enumerate(players_state)
+                                 if i != seat and not p.folded and not p.all_in}
+                seat = (seat + 1) % seats
+            if sum(not p.folded for p in players_state) == 1:
                 break
-        committed = [p.committed for p in players_state]
-        pot = 2 * min(committed)
-        stacks = [p.stack + p.committed - pot // 2 for p in players_state]
-        ranks = [(-1,) if p.folded else bot.rank_hand((*cards[seat*2:seat*2+2], *cards[4:]))
-                 for seat, p in enumerate(players_state)]
-        if ranks[0] == ranks[1]:
-            stacks = [stack + pot // 2 for stack in stacks]
-        else:
-            stacks[int(ranks[1] > ranks[0])] += pot
+        ranks = [bot.rank_hand((*cards[i*2:i*2+2], *cards[2*seats:])) for i in range(seats)]
+        payout = [0] * seats
+        previous = 0
+        for level in sorted({p.committed for p in players_state} - {0}):
+            contributors = [i for i, p in enumerate(players_state) if p.committed >= level]
+            eligible = [i for i in contributors if not players_state[i].folded]
+            if not eligible:
+                assert len(contributors) == 1
+                eligible = contributors
+            best = max(ranks[i] for i in eligible)
+            winners = [i for i in eligible if ranks[i] == best]
+            winners.sort(key=lambda i: (i - button - 1) % seats)
+            share, odd = divmod((level - previous) * len(contributors), len(winners))
+            for index, winner in enumerate(winners):
+                payout[winner] += share + (index < odd)
+            previous = level
+        stacks = [p.stack + chips for p, chips in zip(players_state, payout)]
+        assert sum(stacks) == 10000 * (seats + sum(rebuys))
         if overlay is not None:
-            pre_bet_pot, hand_class, hero_before, opponent_before = overlay
-            if hand_class == 1:
-                incremental = max(0, pot // 2 - opponent_before)
-            elif players_state[1-hero_seat].folded:
-                incremental = pre_bet_pot
-            else:
-                incremental = -max(0, pot // 2 - hero_before)
-            totals["incremental_chips"] += incremental
+            pot, committed, villain = overlay
+            showdown = (1 + (ranks[hero_seat] > ranks[villain]) -
+                        (ranks[hero_seat] < ranks[villain])) / 2
+            totals["incremental_chips"] += (
+                payout[hero_seat] - (players_state[hero_seat].committed - committed) - showdown * pot
+            )
         for player in players:
             player.on_hand_end({"history": history})
     return [stack - 10000 * (1 + rebuy) for stack, rebuy in zip(stacks, rebuys)], totals
 
 
-def matches(opponents=(bot.MyBot, ThresholdOpponent, PassiveOpponent)):
-    modes = ("off", "standard", "boundary", "control")
+def blind_sweep(target, calibrated):
+    from itertools import combinations
+    bb = bot.MyBot()
+    state = types.SimpleNamespace(
+        parameters={"reference_policy": True, "calibrated_preflop": calibrated, "bot_logging": "off"},
+        street="preflop", me=1, button=0, big_blind=100, my_stack=9900,
+        players=[{"team_id": "sb", "bet": target, "stack": 10000-target},
+                 {"team_id": "bb", "bet": 100, "stack": 9900}],
+        active_opponents=[0], history=[{"street": "preflop", "action": "raise", "seat": 0}],
+        pot=100+target, to_call=target-100, current_bet=target, can_raise=2*target-100 <= 10000,
+        min_raise_to=2*target-100, max_raise_to=10000, can_check=False,
+        legal=["fold", "call", "raise"],
+    )
+    counts = Counter()
+    for hole in combinations(bot.DECK, 2):
+        state.hole = hole
+        counts[type(bb.get_action(state)).__name__.lower()] += 1
+    return counts
+
+
+def matches(opponents=(bot.MyBot, ThresholdOpponent, PassiveOpponent), seats=2, seeds=12, hands=50,
+            modes=("off", "range_standard", "range", "range_value"), seed_start=88000):
     for opponent in opponents:
         results = {mode: [] for mode in modes}
         logs = {mode: Counter() for mode in modes}
-        for seed in range(12):
-            rng = random.Random(88000 + seed)
-            deals = [rng.sample(bot.DECK, 9) for _ in range(50)]
+        for seed in range(seeds):
+            rng = random.Random(seed_start + seed)
+            deals = [rng.sample(bot.DECK, seats * 2 + 5) for _ in range(hands)]
             for mode in modes:
                 pair = []
-                for seat in (0, 1):
-                    players, settings = [opponent(), opponent()], ["off", "off"]
+                for seat in (seed % seats, (seed + seats // 2) % seats):
+                    players = [factory() for factory in
+                               (opponent if isinstance(opponent, tuple) else (opponent,) * seats)]
+                    settings = ["off"] * seats
                     players[seat], settings[seat] = bot.MyBot(), mode
                     pnl, counts = play(players, settings, deals, seat)
-                    pair.append((pnl[seat], pnl[seat] > pnl[1-seat]))
+                    pair.append((pnl[seat], all(pnl[seat] > score for i, score in enumerate(pnl) if i != seat)))
                     for key, count in counts.items():
                         if key == "max_ms":
                             logs[mode][key] = max(logs[mode][key], count)
                         else:
                             logs[mode][key] += count
                 results[mode].append(pair)
-        print(opponent.__name__)
+        print(seats, "seats", opponent if isinstance(opponent, tuple) else opponent.__name__)
         for mode, pairs in results.items():
             net = [sum(item[0] for item in pair) / 2 for pair in pairs]
             baseline = [sum(item[0] for item in pair) / 2 for pair in results["off"]]
+            reference = [sum(item[0] for item in pair) / 2
+                         for pair in results.get("reference", results["off"])]
             print(mode, "P&L/match", interval(net), "delta", interval(a-b for a,b in zip(net, baseline)),
-                  "firsts", sum(item[1] for pair in pairs for item in pair), "/24", dict(logs[mode]))
+                  "vs reference", interval(a-b for a,b in zip(net, reference)),
+                  "firsts", sum(item[1] for pair in pairs for item in pair), f"/{2 * seeds}", dict(logs[mode]))
 
 
 if __name__ == "__main__":
     if "--test" in sys.argv:
         unittest.main(argv=[sys.argv[0]])
+    elif "--blind-defense" in sys.argv:
+        for target in (200, 300, 600, 2000):
+            print(target, {name: dict(blind_sweep(target, enabled))
+                           for name, enabled in (("old", False), ("calibrated", True))})
+        lineup = (bot.MyBot, ThresholdOpponent, PassiveOpponent, CallingStation,
+                  bot.MyBot, ThresholdOpponent)
+        for seed in (347000, 357000):
+            matches((lineup,), seats=6, seeds=12, seed_start=seed,
+                    modes=("off", "reference_old", "reference_pre", "reference_post", "reference"))
+    elif "--two-street" in sys.argv:
+        matches((PassiveOpponent, ThresholdOpponent), seats=2, seeds=8, seed_start=367000,
+                modes=("off", "reference", "reference_geometric", "reference_steal"))
+    elif "--boundaries" in sys.argv:
+        boundary_controls()
+    elif "--reference" in sys.argv:
+        for seed in (156000, 166000):
+            matches(((bot.MyBot, ThresholdOpponent, PassiveOpponent, CallingStation,
+                      bot.MyBot, ThresholdOpponent),), seats=6, seeds=12,
+                    modes=("off", "reference"), seed_start=seed)
+    elif "--holdout" in sys.argv:
+        matches(((bot.MyBot, ThresholdOpponent, PassiveOpponent) * 2,),
+                seats=6, seed_start=99000)
+        matches((CallingStation,), seed_start=99001)
     else:
         synthetic()
-        matches()
+        matches((bot.MyBot, ThresholdOpponent, PassiveOpponent, CallingStation))
+        matches(((bot.MyBot, ThresholdOpponent, PassiveOpponent) * 2,), seats=6)
