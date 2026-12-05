@@ -31,11 +31,28 @@ LIVE_PARAMETERS = {
 RANKS = "23456789TJQKA"
 DECK = tuple(rank + suit for rank in RANKS for suit in "cdhs")
 
+# Cap the geometric turn bet so a shallow-pot line cannot open for many times
+# the pot (research-proposal-3 item 4: the old selector preferred a 12x-pot arm).
+MAX_GEOMETRIC_TURN_RATIO = 2.0
+
 
 def field(record, name, default=None):
     if isinstance(record, dict):
         return record.get(name, default)
     return getattr(record, name, default)
+
+
+def coerced(action):
+    """True when a history record is not a genuine bot decision.
+
+    The engine records substituted or auto actions with a ``source`` field
+    (``coerced``, ``invalid``, ``timeout``, ``auto``) rather than a boolean
+    ``coerced`` flag, so a coerced action would otherwise enter opponent reads.
+    """
+    source = field(action, "source", None)
+    if source is not None and source != "bot":
+        return True
+    return bool(field(action, "coerced", False))
 
 
 def river_sizes(pot, minimum, maximum, increment=1, mode="boundary"):
@@ -319,6 +336,7 @@ class MyBot(Bot):
         self.pending = None
         self.pending_steal = None
         self.geometric_turn = False
+        self.geometric_seat = None
         self.extra_call = 0
         self.log_detail = None
         self.log_hand = None
@@ -329,6 +347,7 @@ class MyBot(Bot):
         self.pending = None
         self.pending_steal = None
         self.geometric_turn = False
+        self.geometric_seat = None
         self.extra_call = 0
 
     def get_action(self, state):
@@ -400,14 +419,25 @@ class MyBot(Bot):
         if state.street == "river":
             if strength < 0.88 or not floor <= ceiling <= 1.5 * state.pot:
                 return Check()
+            # Invalidate the plan when the line materially changed: the turn was
+            # reraised or a different opponent is now in the hand.
+            if self.geometric_seat != seat or any(
+                    field(a, "street") == "turn" and field(a, "seat") == seat
+                    and field(a, "action") in ("raise", "bet", "all_in")
+                    for a in state.history):
+                return None
             size = ceiling
         else:
             increment = field(state.rules, "chip_increment", 1)
             sizes = geometric_sizes(state.pot, effective, floor, ceiling, increment)
+            # Reject geometries whose turn price exceeds the tested maximum ratio
+            # so a shallow pot cannot open for many times the pot.
+            sizes = [size for size in sizes if size <= MAX_GEOMETRIC_TURN_RATIO * state.pot]
             if strength < 0.82 or not sizes:
                 return None
             size = min(sizes, key=lambda bet: abs(bet - 0.65 * state.pot))
             self.geometric_turn = True
+            self.geometric_seat = seat
             if self.log_detail is not None:
                 self.log_detail["arms"] = sizes
         if self.log_detail is not None:
@@ -600,7 +630,63 @@ class MyBot(Bot):
         self.pending = (context, arm, hand_class, len(history), seat, state.me)
         return self.log_raise(state, own_bet + size)
 
+    def record_public_steals(self, result):
+        """Bootstrap the steal learner from other players' small-blind opens.
+
+        The bot rarely steals itself, so it could never reach the observation
+        gate. Public preflop sequences (an unopened SB open followed by the
+        big blind's response) give a clean, card-independent stream of defense
+        observations keyed by the defending team.
+        """
+        history = field(result, "history", ()) or ()
+        players = field(result, "players", ()) or ()
+        me = field(result, "me", self.log_seat)
+        sb_seat = bb_seat = None
+        sb_amt = bb_amt = 0
+        for action in history:
+            kind = field(action, "action")
+            if kind == "small_blind":
+                sb_seat, sb_amt = field(action, "seat"), field(action, "amount", 0) or 0
+            elif kind == "big_blind":
+                bb_seat, bb_amt = field(action, "seat"), field(action, "amount", 0) or 0
+        if sb_seat is None or bb_seat is None or not bb_amt or me in (sb_seat, bb_seat):
+            return
+        stack_start = {
+            field(p, "seat"): (field(p, "stack", 0) or 0) + (field(p, "committed", 0) or 0)
+            - (field(p, "won", 0) or 0)
+            for p in players
+        }
+        team_of = {field(p, "seat"): field(p, "team_id") for p in players}
+        for index, action in enumerate(history):
+            if field(action, "street") != "preflop":
+                return
+            kind = field(action, "action")
+            if kind in ("raise", "bet", "all_in"):
+                # Only a clean SB open into an unopened pot qualifies.
+                if field(action, "seat") != sb_seat:
+                    return
+                response = next((a for a in history[index + 1:]
+                                 if field(a, "seat") == bb_seat), None)
+                resp_kind = field(response, "action")
+                if (response is None or field(response, "street") != "preflop"
+                        or resp_kind not in ("fold", "call", "raise", "all_in")
+                        or coerced(action) or coerced(response)):
+                    return
+                team = team_of.get(bb_seat)
+                if team is None:
+                    return
+                effective = min(stack_start.get(sb_seat, 0), stack_start.get(bb_seat, 0))
+                bucket = "short" if effective < 25 * bb_amt else "deep"
+                self.steal_reads[(team, bucket)][resp_kind] += 1
+                if self.log_mode != "off":
+                    self.emit_log("steal_observation", opponent=team, response=resp_kind,
+                                  bucket=bucket)
+                return
+            if kind not in ("fold", "check", "small_blind", "big_blind"):
+                return
+
     def on_hand_end(self, result):
+        self.record_public_steals(result)
         if self.pending_steal is not None:
             key, index, hero, villain, trial = self.pending_steal
             self.pending_steal = None
@@ -608,7 +694,7 @@ class MyBot(Bot):
             if (len(actions) == 2 and field(actions[0], "seat") == hero
                     and field(actions[0], "action") in ("raise", "bet")
                     and field(actions[1], "seat") == villain
-                    and not any(field(action, "coerced", False) for action in actions)):
+                    and not any(coerced(action) for action in actions)):
                 response = field(actions[1], "action")
                 if response in ("fold", "call", "raise", "all_in"):
                     self.steal_reads[key][response] += 1
@@ -617,21 +703,21 @@ class MyBot(Bot):
         pending, self.pending = self.pending, None
         if self.log_mode != "off":
             history = field(result, "history", ()) or ()
-            coerced = [i for i, action in enumerate(history)
-                       if field(action, "coerced", False) and field(action, "seat") == self.log_seat]
-            if coerced:
-                self.emit_log("coerced", seq=coerced)
+            forced = [i for i, action in enumerate(history)
+                      if coerced(action) and field(action, "seat") == self.log_seat]
+            if forced:
+                self.emit_log("coerced", seq=forced)
         if pending is None:
             return
         context, size, hand_class, start, seat, hero = pending
         actions = list(field(result, "history", ()))[start:]
-        if not actions or field(actions[0], "seat") != hero or field(actions[0], "coerced", False):
+        if not actions or field(actions[0], "seat") != hero or coerced(actions[0]):
             return
         if field(actions[0], "action") not in ("raise", "bet", "all_in"):
             return
         response = next((action for action in actions[1:] if field(action, "seat") == seat), None)
         action = field(response, "action")
-        if action not in ("fold", "call", "raise", "all_in") or field(response, "coerced", False):
+        if action not in ("fold", "call", "raise", "all_in") or coerced(response):
             return
         if self.log_mode != "off":
             self.emit_log("river_response", opponent=context[0], arm=str(size), response=action,
@@ -639,7 +725,7 @@ class MyBot(Bot):
         extra = 0
         if hand_class == 1 and action in ("raise", "all_in"):
             call = next((action for action in actions[2:] if field(action, "seat") == hero), None)
-            if field(call, "action") == "call" and not field(call, "coerced", False):
+            if field(call, "action") == "call" and not coerced(call):
                 # The brief does not specify history amount semantics. Use the
                 # actual call cost captured in get_action instead.
                 extra = self.extra_call
