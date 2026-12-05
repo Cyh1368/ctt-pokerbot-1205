@@ -383,6 +383,45 @@ class RiverTests(unittest.TestCase):
         plain.get_action(self._tt_state("preflop", ["As", "Ks"], [], 1950, 1900, 50))
         self.assertEqual(sum(plain.stack_in.values()), 0)
 
+    def _deep_open(self, hole, params, stack=168000, open_to=220):
+        return types.SimpleNamespace(
+            street="preflop", me=0, button=1, big_blind=100, variant="nlhe", rules={},
+            hole=list(hole), board=[], my_stack=stack, can_raise=True, can_check=False,
+            to_call=open_to, current_bet=open_to, pot=open_to + 100, min_raise_to=2 * open_to,
+            max_raise_to=stack, legal=["fold", "call", "raise"], parameters=params,
+            history=[{"street": "preflop", "seat": 1, "action": "raise", "amount": open_to}],
+            players=[{"team_id": "hero", "stack": stack, "bet": 0, "committed": 0, "folded": False, "all_in": False},
+                     {"team_id": "v", "stack": 100000, "bet": open_to, "committed": open_to, "folded": False, "all_in": False}],
+            active_opponents=[1])
+
+    def _jam_call(self, hole, params, hero_stack=84119, hero_committed=1000, opp_committed=130064):
+        return types.SimpleNamespace(
+            street="river", me=0, button=1, big_blind=100, variant="nlhe", rules={},
+            hole=list(hole), board=["Qs", "Jc", "7d", "2h", "3s"], my_stack=hero_stack,
+            can_raise=False, can_check=False, to_call=min(hero_stack, opp_committed - hero_committed),
+            current_bet=opp_committed, pot=hero_committed + opp_committed, min_raise_to=0,
+            max_raise_to=hero_stack, legal=["fold", "call"], parameters=params,
+            history=[{"street": "river", "seat": 1, "action": "all_in", "amount": opp_committed}],
+            players=[{"team_id": "hero", "stack": hero_stack, "bet": hero_committed, "committed": hero_committed, "folded": False, "all_in": False},
+                     {"team_id": "v", "stack": 0, "bet": opp_committed, "committed": opp_committed, "folded": False, "all_in": True}],
+            active_opponents=[1])
+
+    def test_matched_risk_guard_caps_deep_shoves_and_reprices_calls(self):
+        raw = {"strategy": "threshold", "shove_equity": 0.20, "bot_logging": "off", "shove_policy": "off"}
+        # Raw 20% policy shoves any hand over 20% equity vs random at any depth.
+        self.assertIsInstance(bot.MyBot().get_action(self._deep_open(["9d", "4c"], dict(raw, matched_risk_guard=False))), bot.AllIn)
+        # The guard turns a deep weak shove into a capped value raise, never a shove.
+        guarded = bot.MyBot().get_action(self._deep_open(["9d", "4c"], dict(raw, matched_risk_guard=True)))
+        self.assertNotIsInstance(guarded, bot.AllIn)
+        # Premium value shoves are preserved.
+        self.assertIsInstance(bot.MyBot().get_action(self._deep_open(["Ks", "Kh"], dict(raw, matched_risk_guard=True))), bot.AllIn)
+        # A call facing an overbet all-in is repriced on the contestable pot: a
+        # dominated hand that the raw policy calls becomes a fold.
+        self.assertIsInstance(bot.MyBot().get_action(self._jam_call(["9s", "2h"], dict(raw, matched_risk_guard=False))), bot.Call)
+        self.assertIsInstance(bot.MyBot().get_action(self._jam_call(["9s", "2h"], dict(raw, matched_risk_guard=True))), bot.Fold)
+        # Guard off reproduces the raw policy exactly.
+        self.assertIsInstance(bot.MyBot().get_action(self._jam_call(["9s", "2h"], dict(raw, matched_risk_guard=False))), bot.Call)
+
 
 def synthetic():
     sizes = {"standard": [50, 75, 100], "boundary": [50, 51, 75, 100, 101],

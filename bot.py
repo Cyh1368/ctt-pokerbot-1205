@@ -43,6 +43,10 @@ LIVE_PARAMETERS = {
     "prize_risk": {
         "type": "choice", "options": ["3_bb", "10_bb", "25_bb", "uncapped"], "default": "uncapped",
     },
+    "matched_risk_guard": {
+        "type": "boolean", "label": "Universal matched-risk check on shoves and calls",
+        "default": True,
+    },
     "geometric_value": {"type": "boolean", "default": False},
     "selective_steal": {"type": "boolean", "default": False},
     "calibrated_preflop": {"type": "boolean", "default": True},
@@ -78,6 +82,17 @@ TOP_THREE_MIN_REACH = {"few": 0.16, "some": 0.22, "many": 0.28}
 # Largest chip-EV sacrifice relative to the action we would otherwise take
 # (in big blinds) allowed by the risk budget.
 TOP_THREE_RISK_BB = {"chip_ev": 0.0, "moderate": 1.5, "aggressive": 3.0}
+
+# Universal matched-risk guard (research-proposal-7 item 1). Applied after
+# strategy selection so no preset can bypass deep-stack exposure pricing. A
+# deep all-in must clear a real value bar (far above the raw 20% threshold);
+# a weaker one falls back to a capped value raise or a fold. Premium value
+# shoves and short/mid-stack jams (below DEEP_GUARD_BB) are untouched.
+DEEP_GUARD_BB = 100          # matched downside (BB) where the value bar applies
+DEEP_GUARD_STRONG_BB = 150   # stronger bar for very deep speculative exposure
+DEEP_GUARD_VALUE = 0.50      # min equity vs the field to keep a deep all-in
+DEEP_GUARD_STRONG_VALUE = 0.58
+DEEP_GUARD_RAISE = 0.42      # min equity to fall back to a capped value raise
 
 
 def field(record, name, default=None):
@@ -504,6 +519,9 @@ class MyBot(Bot):
                     shove = self.value_shove(state, action, shove_mode, settings.get("chase_target", 0))
                     if shove is not None:
                         action, policy = shove, "shove_" + shove_mode
+            guarded = self.matched_risk_guard(state, action, settings)
+            if guarded is not action:
+                action, policy = guarded, policy + "+guard"
         except Exception as error:
             if logging != "off":
                 self.emit_log("error", street=state.street, error=type(error).__name__)
@@ -640,6 +658,97 @@ class MyBot(Bot):
             return 0.4 * fold_net + 0.6 * (hand_equity * win_net + (1 - hand_equity) * lose_net)
         # Check: see the rest of the hand without adding chips.
         return hand_equity * state.pot - committed
+
+    def _contestable_call(self, state):
+        """Break-even share, refund and contestable pot for calling the current bet.
+
+        An opponent wager beyond hero's coverage is refunded at showdown, so the
+        displayed pot understates the true call price. Returns
+        ``(price, refund, contestable)`` where ``price`` is the break-even equity
+        share against the chips hero can actually win back.
+        """
+        own = state.players[state.me]
+        committed = field(own, "committed", 0)
+        hero_call = min(getattr(state, "to_call", 0), state.my_stack)
+        hero_total = committed + hero_call
+        opponents = [i for i, p in enumerate(state.players) if i != state.me
+                     and field(p, "team_id") is not None and not field(p, "folded", False)]
+        contestable = hero_total + sum(
+            min(field(state.players[i], "committed", 0), hero_total) for i in opponents)
+        refund = max(0, (state.pot + hero_call) - contestable)
+        price = hero_call / max(1, contestable)
+        return price, refund, contestable
+
+    def matched_risk_guard(self, state, action, settings):
+        """Universal matched-risk check applied after strategy selection.
+
+        Only ever restricts, so selecting another preset cannot bypass deep-stack
+        exposure control (research-proposal-7 item 1):
+        - A call is repriced against the contestable pot (refunding an opponent's
+          unmatched overbet); a mis-priced call becomes a fold.
+        - A deep all-in must clear a real value bar; a weaker one falls back to a
+          smaller legal value raise or a fold. Premium value shoves and short or
+          mid-stack jams pass through untouched.
+        """
+        if not settings.get("matched_risk_guard", True):
+            return action
+        players = getattr(state, "players", None)
+        blind = getattr(state, "big_blind", 0)
+        if not players or not blind or not hasattr(state, "hole") or not hasattr(state, "board"):
+            return action
+        opponents = [i for i, p in enumerate(players) if i != state.me
+                     and field(p, "team_id") is not None and not field(p, "folded", False)]
+        if not opponents:
+            return action
+        own = players[state.me]
+        committed = field(own, "committed", 0)
+        own_bet = field(own, "bet", 0)
+
+        # (A) Calling a bet: reprice against the contestable pot. Only the refund
+        # case (an opponent overbet beyond hero's coverage) differs from the
+        # displayed-pot price, so normal calls are unaffected.
+        if isinstance(action, Call) and getattr(state, "to_call", 0):
+            price, refund, contestable = self._contestable_call(state)
+            if refund <= 0:
+                return action
+            hand_equity = (conditioned_equity(state) if len(opponents) == 1 else
+                           equity(state.hole, state.board, len(opponents), state.variant, iterations=200))
+            keep = hand_equity >= price + 0.04
+            if self.log_detail is not None:
+                self.log_detail.update(guard="call", contestable=contestable, refund=refund,
+                                       price=round(price, 3), eq=round(hand_equity, 3),
+                                       guard_result="call" if keep else "fold")
+            return action if keep else Fold()
+
+        # (B) All-in raise: cap deep speculative exposure, preserve premium value.
+        if isinstance(action, (Raise, AllIn)):
+            raise_to = state.max_raise_to if isinstance(action, AllIn) else getattr(action, "amount", 0)
+            hero_after = committed + max(0, raise_to - own_bet)
+            biggest = max((field(state.players[i], "committed", 0) + field(state.players[i], "stack", 0)
+                           for i in opponents), default=hero_after)
+            downside = min(hero_after, biggest)
+            depth = downside / max(1, blind)
+            if depth < DEEP_GUARD_BB:
+                return action
+            hand_equity = (conditioned_equity(state)
+                           if state.street != "preflop" and len(opponents) == 1 else
+                           equity(state.hole, state.board, len(opponents), state.variant, iterations=200))
+            bar = DEEP_GUARD_STRONG_VALUE if depth >= DEEP_GUARD_STRONG_BB else DEEP_GUARD_VALUE
+            if self.log_detail is not None:
+                self.log_detail.update(guard="shove", depth_bb=round(depth, 1), downside=downside,
+                                       eq=round(hand_equity, 3), value_bar=bar)
+            if hand_equity >= bar:
+                if self.log_detail is not None:
+                    self.log_detail["guard_result"] = "shove"
+                return action
+            if self.log_detail is not None:
+                self.log_detail["guard_result"] = "downgrade"
+            if hand_equity >= DEEP_GUARD_RAISE and state.can_raise:
+                call_cost = min(getattr(state, "to_call", 0), state.my_stack)
+                size = own_bet + call_cost + round(0.65 * (state.pot + call_cost))
+                return self.log_raise(state, size)
+            return Check() if state.can_check else Fold()
+        return action
 
     def prize_chase_action(self, state, action, settings):
         target = settings.get("top_three_target", LIVE_PARAMETERS["top_three_target"]["default"])
