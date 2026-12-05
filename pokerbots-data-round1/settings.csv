@@ -1,0 +1,3 @@
+version,revision,submitted_at,first_hand_id,parameters_json
+3,0,,3286,"{""bot_logging"": ""compact"", ""geometric_value"": false, ""selective_steal"": false, ""calibrated_preflop"": true, ""street_range_weights"": true, ""reference_policy"": false, ""river_policy"": ""off"", ""scale_river_sizes"": false, ""river_prior_weight"": 1}"
+4,0,,3385,"{""bot_logging"": ""compact"", ""shove_policy"": ""off"", ""chase_target"": 0, ""geometric_value"": false, ""selective_steal"": false, ""calibrated_preflop"": true, ""street_range_weights"": true, ""reference_policy"": false, ""river_policy"": ""off"", ""scale_river_sizes"": false, ""river_prior_weight"": 1}"
