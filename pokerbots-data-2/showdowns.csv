@@ -1,0 +1,419 @@
+hand_id,seat,cards,hand_name
+3518,1,5d Kd,Two Pair
+3518,5,3s 4d,Pair
+3553,4,Qd Qc,Pair
+3553,5,Ac Tc,Two Pair
+3569,4,Td Th,Two Pair
+3569,5,Ah Ad,Two Pair
+3589,0,Qc Qd,Pair
+3589,5,Kh 6c,Pair
+3615,1,Qc Ks,Flush
+3615,5,Js 9h,Straight
+3636,0,Tc Td,Pair
+3636,5,Ac 7s,Pair
+3676,3,Qs 5c,Pair
+3676,4,5h Jh,Two Pair
+3713,1,Ac Qs,Pair
+3713,4,8h Kc,Pair
+3784,1,Ac Ad,Two Pair
+3784,4,2c Js,Three of a Kind
+3888,1,Qc Js,Straight
+3888,3,Qd Kh,Straight
+3902,1,Jd Jc,Full House
+3902,2,Qs Qd,Full House
+3902,3,Kd 5d,Full House
+3935,3,7d 9h,Straight
+3935,4,Kh Ac,High Card
+3951,1,Kc Ks,Pair
+3951,2,Ah Qs,Pair
+3951,3,6s 6h,Pair
+4020,2,Ks 9s,Two Pair
+4020,3,Ts Qc,Pair
+4049,3,Ks 4d,Three of a Kind
+4049,4,Ad Kh,Two Pair
+4067,2,Qs Qc,Three of a Kind
+4067,3,Td 5s,Pair
+4211,0,Jh 9s,Pair
+4211,2,4d Ad,Two Pair
+4240,1,4s 6s,Two Pair
+4240,4,8h 5h,Pair
+4364,3,6d Qs,High Card
+4364,5,Ks 8d,Pair
+4381,3,7s Jc,Two Pair
+4381,5,Ac Th,Pair
+4422,3,Qd Ah,Flush
+4422,5,8s Qc,Pair
+4450,4,Ah 2h,Pair
+4450,5,Ts Jh,Pair
+4553,1,8d 8s,Two Pair
+4553,3,7s Ad,Pair
+4553,5,7h 7d,Two Pair
+4606,1,Ad Ah,Full House
+4606,3,Th 6d,Straight
+4643,1,Qd 5c,Three of a Kind
+4643,3,Kd Kc,Two Pair
+4682,1,8h 8s,Pair
+4682,3,Qs 5d,Pair
+4731,3,3h 8s,High Card
+4731,4,Jc Ah,Pair
+4762,0,Ts Jh,Straight
+4762,1,Ks Ah,Two Pair
+4762,3,8s 6s,Pair
+4783,3,9c 3d,Pair
+4783,4,Ad 9h,Pair
+4796,3,Ks 7h,Full House
+4796,4,Ac 4s,Two Pair
+4805,3,Ac Kc,Two Pair
+4805,4,5d Ad,Three of a Kind
+4822,3,7d 3s,High Card
+4822,5,Ac 6c,High Card
+4833,3,Kd 7c,Pair
+4833,4,Ac 3h,Two Pair
+4854,3,4c 8h,High Card
+4854,4,4h Kd,High Card
+4854,5,Ks Ad,High Card
+4882,3,Ac Kc,Pair
+4882,4,3h Ks,Pair
+4894,3,4c 5s,High Card
+4894,4,Ad Kc,Pair
+4959,1,Js Qc,Pair
+4959,5,6s 6c,Two Pair
+5074,1,5c 5d,Pair
+5074,3,7h Ac,Pair
+5101,1,Ts 8d,Pair
+5101,2,4h 4c,Three of a Kind
+5173,0,Qh Th,Pair
+5173,3,8d Kd,Pair
+5215,1,7c Ac,High Card
+5215,2,Qd 2c,High Card
+5215,3,2h 2d,Pair
+5241,1,6h Ad,Two Pair
+5241,3,As 2h,Two Pair
+5318,1,Qd Tc,Pair
+5318,5,9h Jh,Flush
+5342,1,Kc 7s,High Card
+5342,3,Ac 5s,Pair
+5386,0,8h Jh,Straight
+5386,5,Tc Qs,High Card
+5425,0,Ad 8h,Two Pair
+5425,5,As 8s,Two Pair
+5484,0,Qd Td,Pair
+5484,4,Ah 3d,Two Pair
+5716,1,7s 6s,Three of a Kind
+5716,3,8s 8h,Two Pair
+5726,3,Th Tc,Two Pair
+5726,5,5h Qh,Two Pair
+5734,1,Qs Qd,Pair
+5734,4,Th Qh,Straight
+5743,0,Qc 9s,Pair
+5743,5,6d Jd,Two Pair
+6000,3,2c 8d,High Card
+6000,5,7d 7c,Three of a Kind
+6012,3,Td 5d,High Card
+6012,4,8d 8h,Three of a Kind
+6153,3,Ac Qd,Pair
+6153,4,Kc Ks,Pair
+6183,2,Ad Qc,Pair
+6183,3,9c 7h,Pair
+6201,0,Qc Qs,Pair
+6201,3,Ah Qd,Pair
+6347,0,Td Ts,Pair
+6347,3,Ac 3h,Pair
+6443,1,Ac Ks,Pair
+6443,4,Jh Ah,Pair
+6464,1,As Kc,Two Pair
+6464,3,Ah 8d,Pair
+6488,2,Qd Qc,Three of a Kind
+6488,3,Ks 9s,Straight
+6714,1,Ac 9c,High Card
+6714,2,9s Tc,Pair
+6780,0,Kh Kd,Two Pair
+6780,3,Kc Td,Two Pair
+6792,1,Qd 8s,Pair
+6792,3,Jd Ad,Pair
+6800,1,Qs 9d,Pair
+6800,3,Ac Td,High Card
+6800,4,As Kd,High Card
+6810,1,Th 2h,Pair
+6810,2,8s Js,Pair
+6866,1,7c 2c,Two Pair
+6866,2,9c Ac,Two Pair
+6877,1,As Ah,Two Pair
+6877,2,Kc Kd,Two Pair
+6898,0,Kc Kd,Three of a Kind
+6898,1,4h 8c,Pair
+6898,3,9s Ac,High Card
+6913,0,Ad 5d,Pair
+6913,1,Kd Ah,High Card
+6993,0,Jc Ah,Pair
+6993,1,Ts Tc,Three of a Kind
+7044,1,Ac 5s,High Card
+7044,3,9d 9h,Pair
+7096,1,Jc 8c,Pair
+7096,3,Th As,Pair
+7163,0,Jc Qd,Pair
+7163,2,9s As,Pair
+7173,1,Qh 9h,Two Pair
+7173,3,Qc Kh,Two Pair
+7201,1,Qh 4c,Pair
+7201,2,Js Jd,Three of a Kind
+7250,1,6d 9h,Two Pair
+7250,2,As Ac,Two Pair
+7286,0,Kh Kc,Three of a Kind
+7286,1,5c 6h,Pair
+7286,3,Qd Ks,Two Pair
+7565,1,Kc Ks,Two Pair
+7565,2,Jh 2h,Two Pair
+7579,0,Jc Jd,Two Pair
+7579,2,Js 2d,Pair
+7591,2,6s 3s,Pair
+7591,3,Qc Kc,Pair
+7660,2,4h 8s,High Card
+7660,4,Ad Kd,High Card
+7692,2,6s 4s,Pair
+7692,3,Kd Qs,High Card
+7730,2,Ac Ah,Three of a Kind
+7730,3,Kd 2h,Two Pair
+7765,0,4s 4h,Pair
+7765,1,8s 8h,Pair
+7781,2,6h Td,High Card
+7781,3,Jh 6c,High Card
+7949,0,Td 9s,Pair
+7949,4,Js Ah,High Card
+8002,0,As Qh,Three of a Kind
+8002,5,Ad Ks,Three of a Kind
+8118,0,As 8d,Pair
+8118,1,Ad 9s,Pair
+8131,2,9s 5s,Pair
+8131,3,Jd Ah,Two Pair
+8148,0,Th Ac,Two Pair
+8148,2,6h 9h,Pair
+8254,0,Kd 5s,High Card
+8254,1,Kh Jc,High Card
+8305,0,Qh Ad,Pair
+8305,2,Js 9h,Pair
+8355,2,Th 3h,Two Pair
+8355,3,Ad As,Two Pair
+8522,0,Th Td,Three of a Kind
+8522,2,Kd Ts,Two Pair
+8585,1,6d 6c,Pair
+8585,2,9h Kd,Pair
+8615,1,9s 9h,Pair
+8615,2,Jc 3s,Two Pair
+8615,5,Kc Qc,Pair
+8644,2,9d Ah,Two Pair
+8644,4,9s Ks,Two Pair
+8660,2,Ks Kd,Pair
+8660,3,As Ad,Pair
+8683,1,4h 7h,Three of a Kind
+8683,2,Jc Qc,Pair
+8697,1,7d 7s,Full House
+8697,2,Kh Jc,Pair
+8714,0,9s Ks,High Card
+8714,2,Qs 7c,Pair
+8786,2,8s 8d,Two Pair
+8786,4,As Js,Pair
+8837,1,Th Tc,Two Pair
+8837,2,7s 7d,Full House
+8863,0,Qd 9d,High Card
+8863,3,5s As,Pair
+8894,2,Qc 8d,Pair
+8894,4,As Qd,Pair
+8972,1,Kd Ah,Two Pair
+8972,2,3h 9d,Pair
+8990,2,4d 3c,High Card
+8990,4,Kh As,High Card
+9010,3,3h As,Pair
+9010,5,Js Ac,Two Pair
+9029,2,5s Qd,Pair
+9029,3,Ah As,Pair
+9138,0,6c Ad,Pair
+9138,4,Ac Qh,Pair
+9215,2,Th Js,Straight
+9215,5,Ks 9s,Pair
+9413,1,8d Ks,Pair
+9413,3,Kc Jc,Pair
+9451,1,6d Ks,Pair
+9451,5,6s 5d,Pair
+9469,0,9c Kd,Pair
+9469,4,Kh Ks,Two Pair
+9551,1,Td 8h,Two Pair
+9551,5,As 6h,Two Pair
+9562,0,4d Kc,Pair
+9562,4,9s 9h,Full House
+9575,0,4h Jd,Three of a Kind
+9575,2,Kc Ah,Two Pair
+9590,0,2c Qs,Pair
+9590,4,Ac Ad,Pair
+9615,1,3c Ah,High Card
+9615,3,3h 2d,Pair
+9692,0,As 4h,Full House
+9692,4,Qh Ks,Full House
+9796,0,As 4s,Pair
+9796,4,Qc Ks,Pair
+10187,0,Th Qd,Pair
+10187,1,Ac Ah,Two Pair
+10268,1,9d Ac,Pair
+10268,3,5s 6h,Pair
+10322,2,Ad 5s,Two Pair
+10322,4,Kh Ac,Two Pair
+10347,1,3s Qh,Pair
+10347,5,Ad Qc,Pair
+10360,1,Jh Kd,Pair
+10360,3,Ac 4c,Two Pair
+10447,1,7h Ah,Two Pair
+10447,3,Th Kh,Two Pair
+10470,1,As 3c,High Card
+10470,2,7d Qh,Two Pair
+10552,0,Qc Tc,Two Pair
+10552,2,As 6s,Pair
+10583,1,As 7s,Pair
+10583,2,4c 3s,Two Pair
+10583,3,5d 5s,Two Pair
+10689,2,3h Qc,Full House
+10689,5,Ks Kc,Two Pair
+10781,1,7h Jc,Two Pair
+10781,2,2h Ah,Two Pair
+10835,1,Ah 3s,High Card
+10835,2,Jd 4h,Pair
+10901,1,5c 8c,Flush
+10901,2,7d 9s,Pair
+10942,2,Qs 2c,Full House
+10942,4,Th Qc,Full House
+10979,0,Qs 6s,Pair
+10979,2,7s 6d,Pair
+11003,1,Kd Ac,Pair
+11003,2,Ts Qd,Pair
+11071,1,Js Kc,Pair
+11071,2,Tc Qc,High Card
+11091,1,3d Kh,Flush
+11091,2,Tc 8c,High Card
+11096,1,Ac Jc,Pair
+11096,2,6h 5c,Pair
+11169,1,7h Ad,Pair
+11169,2,9s Js,Full House
+11257,0,Qs 4s,Two Pair
+11257,3,5d 4d,Pair
+11332,0,Jh Qc,Two Pair
+11332,2,7s Ks,Pair
+11332,3,5c 6s,Pair
+11375,4,Jc 9s,Two Pair
+11375,5,7d 2s,Two Pair
+11398,1,Jc 3c,High Card
+11398,5,8c 8h,Pair
+11438,1,Td 9d,Pair
+11438,2,5s Ts,Pair
+11462,1,Qd As,Two Pair
+11462,2,8s Qh,Two Pair
+11522,1,4s 6h,Two Pair
+11522,5,Jh Qh,Pair
+11707,1,Kh Jc,Flush
+11707,4,Ad Ac,Straight
+11723,2,2h 9s,Flush
+11723,5,Qh Jh,Flush
+11748,4,Ts Ac,Pair
+11748,5,7d 7s,Two Pair
+11927,2,4c Tc,Flush
+11927,5,Jh Ad,Pair
+11987,3,Ad Tc,High Card
+11987,5,Kd Qc,High Card
+12147,1,As 4c,Two Pair
+12147,5,Ah Js,Pair
+12339,1,9s Qc,Straight
+12339,3,Jc Ah,Three of a Kind
+12586,0,5c Kc,Two Pair
+12586,4,Qd Qh,Two Pair
+12621,1,6h 2h,Two Pair
+12621,2,6c Tc,Two Pair
+12867,0,Ac 9c,Pair
+12867,2,Jh Qs,Pair
+13025,1,Ah 5c,Pair
+13025,3,Ac Ts,Pair
+13025,4,Jd Th,Pair
+13044,0,5h 6d,Full House
+13044,2,Th 9h,Two Pair
+13044,5,Ks Qd,Two Pair
+13064,0,Ks Qh,Pair
+13064,2,7c Kd,High Card
+13064,3,Ad As,Three of a Kind
+13078,0,9h 9s,Pair
+13078,2,Qc As,Pair
+13078,4,Qs Tc,High Card
+13091,0,9c 6s,Three of a Kind
+13091,2,8c 2s,Pair
+13091,3,Jd As,Two Pair
+13107,0,Jh Kd,Pair
+13107,2,4s Ad,Pair
+13107,5,Jd Js,Pair
+13144,0,9h Td,Straight
+13144,5,9d Ah,High Card
+13157,0,Qs 4s,High Card
+13157,4,Td Qh,High Card
+13172,0,5d 9h,High Card
+13172,2,Ks 9c,Pair
+13206,0,Jh Th,High Card
+13206,2,5h Tc,Straight
+13206,4,4d Qc,Pair
+13218,0,Ah Qs,Two Pair
+13218,4,2h Th,Pair
+13218,5,8s 9d,Two Pair
+13233,0,As 2d,Pair
+13233,4,8d 9h,Straight
+13250,0,7h 7d,Pair
+13250,4,Tc 7c,High Card
+13250,5,3c As,Two Pair
+13278,0,Jd Qd,Three of a Kind
+13278,3,9c 9d,Full House
+13278,5,5c 5s,Full House
+13287,0,Jh Ad,Pair
+13287,4,Kc 2s,Two Pair
+13299,0,Kd Kh,Full House
+13299,4,6s 9s,Pair
+13299,5,8d Ad,Pair
+13316,0,3c 2c,Two Pair
+13316,4,Ah 7h,Pair
+13338,0,4c Td,High Card
+13338,4,9s Ts,Pair
+13384,0,As Jc,Pair
+13384,4,7s 4d,Straight
+13426,0,Js 3d,Two Pair
+13426,5,Qh Ad,Pair
+13442,0,9s 4d,Two Pair
+13442,2,Qc Ks,Full House
+13530,0,3d Ad,Pair
+13530,3,Kd Ac,High Card
+13530,4,Kh 5h,High Card
+13562,0,2s 7c,Pair
+13562,2,Ad 4h,Two Pair
+13593,0,Tc Th,Three of a Kind
+13593,2,7s As,High Card
+13619,2,7c 7d,Full House
+13619,4,As Ad,Two Pair
+13637,0,6c 3s,Full House
+13637,1,Kd Kc,Two Pair
+13655,0,Qc 4h,Pair
+13655,2,7h 7d,Two Pair
+13692,0,3c Tc,Two Pair
+13692,3,Kd Js,Pair
+13729,3,Kd Ks,Two Pair
+13729,5,Ac As,Two Pair
+13746,0,Qs 5h,High Card
+13746,4,As 4s,Pair
+13759,0,2h Ts,Straight
+13759,2,As Ad,Pair
+13766,0,Jc 6c,Pair
+13766,2,Td Ac,Pair
+13865,3,4h Ah,Two Pair
+13865,5,3s 3c,Two Pair
+13898,4,Jc Jd,Three of a Kind
+13898,5,Ks 9s,Pair
+13939,3,8h 8s,Three of a Kind
+13939,5,4d 3s,Pair
+13958,1,Qc 9d,Full House
+13958,5,4d 2d,Pair
+13973,3,As 8c,Pair
+13973,5,5d 6d,Pair
+14006,4,Jd Qh,High Card
+14006,5,Jc Kc,High Card
+14023,2,Ks Kc,Pair
+14023,5,9c 4d,Pair

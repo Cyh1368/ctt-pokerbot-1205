@@ -1,0 +1,4 @@
+round,round_label,rank,stack,buyins,buyin_chips,rebuys,eliminated,pnl,bb_per_100,hands,vpip,pfr,raises,calls,checks,folds,showdowns,showdown_wins,hands_won,timeouts,invalid,biggest_win,biggest_loss,vpip_pct,pfr_pct,aggression,wtsd_pct,wsd_pct
+d1_play,Day 1 · Tournament 1 · No-Limit Hold'em,62,9560,1,10000,0,False,-440,-36.667,12,3,1,1,2,2,11,0,0,1,0,0,150,-300,25.0,8.3,0.5,0.0,0.0
+d1_play2,Day 1 · Tournament 2 · No-Limit Hold'em,85,9850,3,30000,2,False,-20150,-255.063,79,11,3,9,17,9,69,8,4,6,0,0,19725,-37399,13.9,3.8,0.53,10.1,50.0
+d1_play3,Day 1 · Tournament 3 · No-Limit Hold'em,98,19423,31,310000,30,False,-290577,-565.325,514,244,215,229,37,17,268,106,69,182,0,0,84269,-139550,47.5,41.8,6.19,20.6,65.1

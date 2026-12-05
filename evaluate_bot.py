@@ -22,7 +22,7 @@ class Action:
 def load_bot():
     api = types.ModuleType("pokerbots")
     helpers = types.ModuleType("pokerbots.helpers")
-    for name in ("Bot", "Call", "Check", "Fold", "Raise"):
+    for name in ("AllIn", "Bot", "Call", "Check", "Fold", "Raise"):
         setattr(api, name, type(name, (Action,), {}))
     helpers.equity = proxy_equity
     with patch.dict(sys.modules, {"pokerbots": api, "pokerbots.helpers": helpers}):
@@ -50,6 +50,35 @@ bot = load_bot()
 
 
 class RiverTests(unittest.TestCase):
+    def test_live_switch_between_original_and_threshold(self):
+        player = bot.MyBot()
+        state = types.SimpleNamespace(
+            street="preflop", variant="nlhe", me=0, hole=["As", "Ks"], board=[],
+            active_opponents=[object()], can_raise=True, can_check=False,
+            legal=["fold", "call", "raise"],
+            parameters={"bot_logging": "off", "shove_policy": "off", "river_policy": "range"},
+        )
+        with (patch.object(player, "baseline", return_value=bot.Fold()) as baseline,
+              patch.object(player, "river_action", return_value=None) as river,
+              patch.object(bot, "equity", return_value=0.20) as estimate):
+            self.assertIsInstance(player.get_action(state), bot.Fold)
+            state.parameters.update(strategy="threshold")
+            self.assertIsInstance(player.get_action(state), bot.AllIn)
+            estimate.assert_called_once_with(state.hole, state.board, 1, state.variant, iterations=500)
+            state.parameters["shove_equity"] = 0.21
+            self.assertIsInstance(player.get_action(state), bot.Fold)
+            state.can_check = True
+            self.assertIsInstance(player.get_action(state), bot.Check)
+            state.can_check, state.can_raise = False, False
+            state.legal = ["fold", "call"]
+            state.parameters["shove_equity"] = 0.20
+            self.assertIsInstance(player.get_action(state), bot.Call)
+            self.assertEqual(baseline.call_count, 1)
+            self.assertEqual(river.call_count, 1)
+            state.parameters["strategy"] = "original"
+            self.assertIsInstance(player.get_action(state), bot.Fold)
+            self.assertEqual(baseline.call_count, 2)
+
     def test_value_shove_covers_only_effective_stack_and_tracks_response(self):
         state = types.SimpleNamespace(
             street="river", can_check=True, can_raise=True, current_bet=0, pot=1000, to_call=0, my_stack=4000, variant="nlhe",
@@ -113,7 +142,7 @@ class RiverTests(unittest.TestCase):
             players=[{"team_id": "hero", "stack": 200}, {"team_id": "villain", "stack": 200}],
             me=0, button=0, min_raise_to=1, max_raise_to=200, rules={},
             history=[{"street": "river", "action": "check", "seat": 1}],
-            hand_number=42, parameters={"river_policy": "boundary", "bot_logging": "debug"},
+            hand_number=42, parameters={"river_policy": "boundary", "bot_logging": "debug", "shove_policy": "off"},
         )
         output = io.StringIO()
         with redirect_stdout(output):
@@ -249,6 +278,23 @@ class RiverTests(unittest.TestCase):
             self.assertEqual(player.top_three_action(state, bot.Call(), params).amount, 10000)
             state.hole = ["Qs", "Qh"]
             self.assertIsNone(player.top_three_action(state, bot.Call(), params))
+
+    def test_prize_chase_can_take_first_double_up_toward_a_larger_target(self):
+        player = bot.MyBot()
+        state = self._tt_state("preflop", ["As", "Ah"], [], 9950, 9900, 50)
+        state.to_call, state.current_bet = 50, 100
+        state.parameters = {"bot_logging": "off"}
+        with (patch.object(bot, "conditioned_equity", return_value=0.85),
+              patch.object(player, "baseline", return_value=bot.Fold())):
+            self.assertEqual(player.get_action(state).amount, 10000)
+
+    def test_prize_forecast_values_both_coverage_and_rebuys(self):
+        covered = bot.prize_forecast(22350, 10000, 20000, 1, 0)
+        short = bot.prize_forecast(22350, 10000, 10000, 1, 0)
+        self.assertGreater(covered(10000, 20000), short(10000, 20000))
+        rebought = bot.prize_forecast(1, 10000, 20000, 2, 1)
+        busted = bot.prize_forecast(1, 10000, 20000, 2, 0)
+        self.assertGreater(rebought(-10000, 0), busted(-10000, 0))
 
     def test_top_three_preset_is_opt_in_and_rank_gated(self):
         player = bot.MyBot()
@@ -477,7 +523,7 @@ def play(players, modes, deals, hero_seat):
                     to_call=due, min_raise_to=minimum, max_raise_to=maximum, legal=legal,
                     can_check=due == 0, can_raise=can_raise, history=history,
                     my_stack=player.stack, active_opponents=opponents, big_blind=100,
-                    parameters={"bot_logging": "off",
+                    parameters={"bot_logging": "off", "shove_policy": "off",
                                 "river_policy": "off" if modes[seat].startswith("reference") else modes[seat],
                                 "reference_policy": modes[seat].startswith("reference"),
                                 "geometric_value": modes[seat] == "reference_geometric",
@@ -556,7 +602,8 @@ def blind_sweep(target, calibrated):
     from itertools import combinations
     bb = bot.MyBot()
     state = types.SimpleNamespace(
-        parameters={"reference_policy": True, "calibrated_preflop": calibrated, "bot_logging": "off"},
+        parameters={"reference_policy": True, "calibrated_preflop": calibrated, "bot_logging": "off",
+                    "shove_policy": "off"},
         street="preflop", me=1, button=0, big_blind=100, my_stack=9900,
         players=[{"team_id": "sb", "bet": target, "stack": 10000-target},
                  {"team_id": "bb", "bet": 100, "stack": 9900}],

@@ -3,19 +3,28 @@ from math import log2
 from time import perf_counter
 from random import Random
 from fractions import Fraction
+from functools import lru_cache
 from collections import Counter, defaultdict
 from itertools import combinations
 
-from pokerbots import Bot, Call, Check, Fold, Raise
+from pokerbots import AllIn, Bot, Call, Check, Fold, Raise
 from pokerbots.helpers import equity
 
 
 LIVE_PARAMETERS = {
+    "strategy": {
+        "type": "choice", "label": "Bot strategy",
+        "options": ["original", "threshold"], "default": "original",
+    },
+    "shove_equity": {
+        "type": "number", "label": "Minimum equity to go all-in (threshold strategy)",
+        "min": 0.0, "max": 1.0, "default": 0.20,
+    },
     "bot_logging": {
         "type": "choice", "options": ["off", "compact", "debug"], "default": "compact",
     },
     "shove_policy": {
-        "type": "choice", "options": ["off", "value", "chase", "top_three", "deep_top_three"], "default": "off",
+        "type": "choice", "options": ["off", "value", "chase", "top_three", "deep_top_three", "prize_chase"], "default": "prize_chase",
     },
     "chase_target": {
         "type": "integer", "label": "Net chips needed this hand to take the lead",
@@ -23,13 +32,16 @@ LIVE_PARAMETERS = {
     },
     "top_three_target": {
         "type": "integer", "label": "Net chips needed from hand start to reach a top-three mark",
-        "min": 0, "max": 500000, "default": 0,
+        "min": 0, "max": 500000, "default": 22350,
     },
     "hands_remaining": {
-        "type": "choice", "options": ["many", "some", "few"], "default": "many",
+        "type": "choice", "options": ["many", "some", "few"], "default": "few",
     },
     "risk_budget": {
-        "type": "choice", "options": ["chip_ev", "moderate", "aggressive"], "default": "moderate",
+        "type": "choice", "options": ["chip_ev", "moderate", "aggressive"], "default": "aggressive",
+    },
+    "prize_risk": {
+        "type": "choice", "options": ["3_bb", "10_bb", "25_bb", "uncapped"], "default": "uncapped",
     },
     "geometric_value": {"type": "boolean", "default": False},
     "selective_steal": {"type": "boolean", "default": False},
@@ -277,6 +289,30 @@ def river_bet_forecast(holdings, pot, size, observed, committed, target):
     return ev / weight_sum, reaches / weight_sum, winning_calls / weight_sum
 
 
+def prize_forecast(target, buyin, cover, opportunities, rebuys_available):
+    """Approximate qualification under a finite number of future stack-in chances."""
+    @lru_cache(maxsize=None)
+    def chance(net, stack, remaining, rebuy_available):
+        if net >= target:
+            return 1.0
+        if not remaining:
+            return 0.0
+        if stack <= 0:
+            if not rebuy_available:
+                return 0.0
+            stack, rebuy_available = buyin, rebuy_available - 1
+        wait = chance(net, stack, remaining - 1, rebuy_available)
+        # Future coverage and opportunity rates are scenario priors.
+        swing = 0.0
+        for opponent_stack in (buyin, cover):
+            risk = min(stack, opponent_stack)
+            swing += 0.5 * (0.55 * chance(net + risk, stack + risk, remaining - 1, rebuy_available)
+                            + 0.45 * chance(net - risk, stack - risk, remaining - 1, rebuy_available))
+        return 0.65 * wait + 0.35 * max(wait, swing)
+
+    return lambda net, stack: chance(net, stack, opportunities, rebuys_available)
+
+
 def starting_score(hole):
     high, low = sorted((RANKS.index(card[0]) + 2 for card in hole), reverse=True)
     if high == low:
@@ -392,6 +428,8 @@ class MyBot(Bot):
         self.on_round_start(None)
 
     def on_round_start(self, info):
+        self.round_buyin = field(info, "starting_stack", 10000)
+        self.rebuys_available = field(info, "max_rebuys", 50)
         self.reads = {}
         self.shove_reads = {}
         self.pending_shove_read = None
@@ -434,27 +472,38 @@ class MyBot(Bot):
         self.log_mode = logging
         self.log_seat = state.me
         try:
-            action = self.river_action(state, mode, settings) if mode != "off" else None
-            policy = mode if action is not None else "reference" if settings.get("reference_policy") else "baseline"
-            if action is None and settings.get("geometric_value"):
-                action = self.geometric_action(state)
-                if action is not None:
-                    policy = "geometric_value"
-            if action is None:
-                action = self.baseline(state)
-                if settings.get("selective_steal"):
-                    action = self.steal_action(state, action)
-            shove_mode = settings.get("shove_policy", "off")
-            if shove_mode in ("top_three", "deep_top_three"):
-                jam = self.top_three_action(state, action, settings)
-                if jam is None and shove_mode == "deep_top_three":
-                    jam = self.deep_pressure(state, action, settings)
-                if jam is not None:
-                    action, policy = jam, shove_mode
-            elif shove_mode != "off":
-                shove = self.value_shove(state, action, shove_mode, settings.get("chase_target", 0))
-                if shove is not None:
-                    action, policy = shove, "shove_" + shove_mode
+            if settings.get("strategy", LIVE_PARAMETERS["strategy"]["default"]) == "threshold":
+                action, policy = self.threshold_action(state, settings), "threshold"
+            else:
+                action = self.river_action(state, mode, settings) if mode != "off" else None
+                policy = mode if action is not None else "reference" if settings.get("reference_policy") else "baseline"
+                if action is None and settings.get("geometric_value"):
+                    action = self.geometric_action(state)
+                    if action is not None:
+                        policy = "geometric_value"
+                if action is None:
+                    action = self.baseline(state)
+                    if settings.get("selective_steal"):
+                        action = self.steal_action(state, action)
+                shove_mode = settings.get("shove_policy", LIVE_PARAMETERS["shove_policy"]["default"])
+                if shove_mode == "prize_chase":
+                    prize_action = self.prize_chase_action(state, action, settings)
+                    if prize_action is not None:
+                        action, policy = prize_action, shove_mode
+                    else:
+                        setup = self.deep_pressure(state, action, settings)
+                        if setup is not None:
+                            action, policy = setup, shove_mode
+                elif shove_mode in ("top_three", "deep_top_three"):
+                    jam = self.top_three_action(state, action, settings)
+                    if jam is None and shove_mode == "deep_top_three":
+                        jam = self.deep_pressure(state, action, settings)
+                    if jam is not None:
+                        action, policy = jam, shove_mode
+                elif shove_mode != "off":
+                    shove = self.value_shove(state, action, shove_mode, settings.get("chase_target", 0))
+                    if shove is not None:
+                        action, policy = shove, "shove_" + shove_mode
         except Exception as error:
             if logging != "off":
                 self.emit_log("error", street=state.street, error=type(error).__name__)
@@ -474,6 +523,20 @@ class MyBot(Bot):
                               position=getattr(state, "position", None), mode=mode)
             self.emit_log("decision", **record)
         return action
+
+    def threshold_action(self, state, settings):
+        threshold = settings.get("shove_equity", LIVE_PARAMETERS["shove_equity"]["default"])
+        opponents = len(state.active_opponents)
+        if opponents:
+            strength = equity(state.hole, state.board, opponents, state.variant, iterations=500)
+            if self.log_detail is not None:
+                self.log_detail.update(eq=round(strength, 3), shove_equity=threshold)
+            if strength >= threshold:
+                if state.can_raise:
+                    return AllIn()
+                if "call" in state.legal:
+                    return Call()
+        return Check() if state.can_check else Fold()
 
     def value_shove(self, state, action, mode, target):
         if (state.street != "river" or not state.can_check or not state.can_raise
@@ -578,6 +641,96 @@ class MyBot(Bot):
         # Check: see the rest of the hand without adding chips.
         return hand_equity * state.pot - committed
 
+    def prize_chase_action(self, state, action, settings):
+        target = settings.get("top_three_target", LIVE_PARAMETERS["top_three_target"]["default"])
+        if not target or self.pending_steal is not None:
+            return None
+        opponents = [i for i, p in enumerate(state.players) if i != state.me
+                     and field(p, "team_id") is not None and not field(p, "folded", False)]
+        if len(opponents) != 1:
+            return None
+        seat = opponents[0]
+        opponent = state.players[seat]
+        own = state.players[state.me]
+        committed, own_bet = field(own, "committed", 0), field(own, "bet", 0)
+        opp_bet = field(opponent, "bet", 0)
+        opp_stack = field(opponent, "stack", 0)
+        stack_start = state.my_stack + committed
+        call = min(state.to_call, state.my_stack)
+        facing_jam = bool(call and field(opponent, "all_in", False))
+        if not facing_jam and not state.can_raise:
+            return None
+        jam_to = min(state.max_raise_to, own_bet + state.my_stack, opp_bet + opp_stack)
+        if not facing_jam and (jam_to < state.min_raise_to or jam_to <= own_bet + call):
+            return None
+
+        buyin = self.round_buyin
+        future = prize_forecast(
+            target, buyin, max(2 * buyin, opp_stack + opp_bet),
+            {"few": 1, "some": 2, "many": 4}.get(settings.get("hands_remaining", LIVE_PARAMETERS["hands_remaining"]["default"]), 4),
+            self.rebuys_available,
+        )
+        strength = conditioned_equity(state)
+        called_strength = max(0.0, strength - 0.08)
+        team = field(opponent, "team_id")
+
+        def outcomes(add, fold, equity_share):
+            win, lose, fold_net, _, _ = self._commit_net(state, seat, add)
+            # An opponent shove can exceed our stack. That excess is refunded.
+            win -= max(0, opp_bet - own_bet - add)
+            return ((fold_net, fold), (win, (1 - fold) * equity_share),
+                    (lose, (1 - fold) * (1 - equity_share)))
+
+        def score(branches):
+            return (sum(p * future(net, stack_start + net) for net, p in branches if p),
+                    sum(p * net for net, p in branches))
+
+        if isinstance(action, Raise) and self.last_raise_to:
+            amount = min(self.last_raise_to, jam_to)
+            baseline = outcomes(amount - own_bet, 0.4, called_strength)
+        elif isinstance(action, Fold):
+            baseline = ((-committed, 1.0),)
+        else:
+            baseline = outcomes(call, 0, strength)
+
+        baseline_prize, baseline_ev = score(baseline)
+        cap = {"3_bb": 3, "10_bb": 10, "25_bb": 25, "uncapped": float("inf")}.get(
+            settings.get("prize_risk", LIVE_PARAMETERS["prize_risk"]["default"]), 25) * state.big_blind
+        candidates = []
+        if facing_jam:
+            if "call" in state.legal and isinstance(action, Fold):
+                candidates.append((None, None, outcomes(call, 0, strength)))
+        else:
+            # Compare an effective shove with a large raise that can build a pot.
+            large = min(jam_to, max(state.min_raise_to,
+                                   own_bet + call + round(1.25 * (state.pot + call))))
+            for size in sorted({large, jam_to}):
+                if isinstance(action, Raise) and self.last_raise_to == size:
+                    continue
+                add = size - own_bet
+                arm = shove_arm(add, state.pot)
+                prior = min(0.75, 0.30 + 0.12 * add / state.pot)
+                fold = self.jam_fold_rate(team, arm, prior)
+                candidates.append((size, arm, outcomes(add, fold, called_strength)))
+
+        best_key, best = (baseline_prize + 0.005, baseline_ev), None
+        for size, arm, branches in candidates:
+            prize, chip_ev = score(branches)
+            if (prize, chip_ev) > best_key and chip_ev >= baseline_ev - cap:
+                best_key, best = (prize, chip_ev), (size, arm)
+        if best is None:
+            return None
+        size, arm = best
+        if self.log_detail is not None:
+            self.log_detail.update(prize_estimate=round(best_key[0], 4),
+                                   baseline_prize=round(baseline_prize, 4),
+                                   chip_ev_delta=round(best_key[1] - baseline_ev, 1))
+        if size is None:
+            return Call()
+        self.pending = None
+        self.pending_shove_read = (team, arm, len(state.history), state.me, seat)
+        return self.log_raise(state, size)
+
     def deep_pressure(self, state, action, settings):
         """Use ordinary raises to enter and build pots at starting-stack depth."""
         if (not state.can_raise or self.pending is not None or self.pending_steal is not None
@@ -631,7 +784,7 @@ class MyBot(Bot):
         otherwise returns the reference action, so it never gives up more chip
         EV than the selected budget when already in contention.
         """
-        target = settings.get("top_three_target", 0) or 0
+        target = settings.get("top_three_target", LIVE_PARAMETERS["top_three_target"]["default"]) or 0
         deep_mode = settings.get("shove_policy") == "deep_top_three"
         progress = 0.65 * target if deep_mode else target
         # Retain the current opponent-aware value shove on the river.
@@ -662,9 +815,9 @@ class MyBot(Bot):
             hand_equity = (conditioned_equity(state) if len(opponents) == 1 else
                            equity(state.hole, state.board, len(opponents), state.variant, iterations=200))
             tolerance = {"chip_ev": 0.0, "moderate": 0.02, "aggressive": 0.05}.get(
-                settings.get("risk_budget", "moderate"), 0.02)
+                settings.get("risk_budget", LIVE_PARAMETERS["risk_budget"]["default"]), 0.02)
             if deep_mode:
-                budget = TOP_THREE_RISK_BB.get(settings.get("risk_budget", "moderate"), 1.5) * blind
+                budget = TOP_THREE_RISK_BB.get(settings.get("risk_budget", LIVE_PARAMETERS["risk_budget"]["default"]), 1.5) * blind
                 tolerance = min(tolerance, budget / max(1, state.pot + state.to_call))
             reaches = state.pot - committed >= progress
             if (isinstance(action, Fold) and "call" in state.legal
@@ -746,8 +899,8 @@ class MyBot(Bot):
         # zero absolute hand P&L; the budget bounds the chip-EV we sacrifice.
         alt_ev = self._action_ev(state, action, committed, hand_equity, seat)
         sacrifice = alt_ev - shove_ev
-        allowance = TOP_THREE_RISK_BB.get(settings.get("risk_budget", "moderate"), 1.5) * blind
-        min_reach = TOP_THREE_MIN_REACH.get(settings.get("hands_remaining", "many"), 0.22)
+        allowance = TOP_THREE_RISK_BB.get(settings.get("risk_budget", LIVE_PARAMETERS["risk_budget"]["default"]), 1.5) * blind
+        min_reach = TOP_THREE_MIN_REACH.get(settings.get("hands_remaining", LIVE_PARAMETERS["hands_remaining"]["default"]), 0.22)
         self.stack_in["candidates"] += 1
         if self.log_detail is not None:
             self.log_detail.update(reason="top_three_jam", bucket=bucket, eq=round(hand_equity, 3),
@@ -1067,6 +1220,9 @@ class MyBot(Bot):
                 return
 
     def on_hand_end(self, result):
+        for player in field(result, "players", ()) or ():
+            if field(player, "seat") == field(result, "me", self.log_seat) and field(player, "stack") == 0:
+                self.rebuys_available = max(0, self.rebuys_available - 1)
         pending, self.pending_shove_read = self.pending_shove_read, None
         if pending is not None:
             team, arm, index, hero, villain = pending
