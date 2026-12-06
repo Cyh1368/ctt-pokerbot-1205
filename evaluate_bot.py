@@ -8,25 +8,18 @@ import sys
 import types
 import unittest
 from collections import Counter
+from pathlib import Path
 from time import perf_counter
 from unittest.mock import patch
 
 import experiment
 
 
-class Action:
-    def __init__(self, amount=0):
-        self.amount = amount
-
-
 def load_bot():
-    api = types.ModuleType("pokerbots")
-    helpers = types.ModuleType("pokerbots.helpers")
-    for name in ("AllIn", "Bot", "Call", "Check", "Fold", "Raise"):
-        setattr(api, name, type(name, (Action,), {}))
-    helpers.equity = proxy_equity
-    with patch.dict(sys.modules, {"pokerbots": api, "pokerbots.helpers": helpers}):
-        import bot
+    sys.path.insert(0, str(Path(__file__).resolve().parent / "pokerbots-starter"))
+    import bot
+
+    bot.equity = proxy_equity
     return bot
 
 
@@ -451,6 +444,58 @@ class RiverTests(unittest.TestCase):
         self.assertIsInstance(bot.MyBot().get_action(self._jam_call(["9s", "2h"], dict(raw, matched_risk_guard=True))), bot.Fold)
         # Guard off reproduces the raw policy exactly.
         self.assertIsInstance(bot.MyBot().get_action(self._jam_call(["9s", "2h"], dict(raw, matched_risk_guard=False))), bot.Call)
+
+
+class VariantTests(unittest.TestCase):
+    def state(self, variant, street, hole, board):
+        from pokerbots import GameState
+
+        return GameState(dict(
+            variant=variant, street=street, hole=hole, board=board, history=[], me=0,
+            players=[dict(seat=0, folded=False), dict(seat=1, folded=False)],
+        ))
+
+    def test_omaha_cannot_play_a_royal_flush_on_the_board(self):
+        hole = ["2h", "3d", "5c", "7s"]
+        state = self.state("plo", "river", hole, ["As", "Ks", "Qs", "Js", "Ts"])
+        self.assertLess(bot.variant_equity(state, [hole])[0], 0.1)
+
+    def test_red_first_river_projects_one_more_card(self):
+        hole = ["As", "Ks"]
+        red = self.state("red_river", "river", hole, ["Qs", "Js", "2d", "3h", "Th"])
+        black = self.state("red_river", "river", hole, ["Qs", "Js", "2d", "3h", "Tc"])
+        last = self.state("red_river", "river2", hole, red.board + ["Ts"])
+        self.assertFalse(bot.final_street(red))
+        self.assertTrue(bot.final_street(black))
+        self.assertTrue(bot.final_street(last))
+        self.assertLess(bot.variant_equity(red, [hole])[0], 1)
+        self.assertEqual(bot.variant_equity(last, [hole])[0], 1)
+
+    def test_short_deck_ranks_flush_over_full_house_and_recognizes_wheel(self):
+        board = ["Ac", "Ad", "6c", "7c", "8c"]
+        flush, _ = bot.river_ranks(["Kc", "Qc"], board, "short_deck")
+        full_house, _ = bot.river_ranks(["Ah", "6h"], board, "short_deck")
+        wheel, _ = bot.river_ranks(["As", "9d"], ["6c", "7d", "8h", "Ks", "Qh"], "short_deck")
+        self.assertGreater(flush, full_house)
+        self.assertEqual(wheel >> 16, 0x49)
+
+    def test_pineapple_can_discard_a_pair_to_keep_a_strong_draw(self):
+        state = self.state("crazy_pineapple", "flop", ["Ah", "Kh", "2c"], ["Qh", "Jh", "2d"])
+        player = bot.MyBot()
+        self.assertEqual(player.get_discard(state).card, "2c")
+        self.assertEqual(player.discarded, ("2c",))
+        player.on_hand_start(state)
+        self.assertEqual(player.discarded, ())
+
+    def test_pineapple_folds_even_in_threshold_mode(self):
+        player = bot.MyBot()
+        state = types.SimpleNamespace(
+            variant="crazy_pineapple", street="preflop", me=0, can_check=False,
+            parameters={"bot_logging": "off", "strategy": "threshold", "shove_equity": 0},
+        )
+        self.assertIsInstance(player.get_action(state), bot.Fold)
+        state.street, state.can_check = "flop", True
+        self.assertIsInstance(player.get_action(state), bot.Check)
 
 
 def synthetic():

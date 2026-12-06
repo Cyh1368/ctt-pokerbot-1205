@@ -1,0 +1,2 @@
+round,round_label,rank,stack,buyins,buyin_chips,rebuys,eliminated,pnl,bb_per_100,hands,vpip,pfr,raises,calls,checks,folds,showdowns,showdown_wins,hands_won,timeouts,invalid,biggest_win,biggest_loss,vpip_pct,pfr_pct,aggression,wtsd_pct,wsd_pct
+d2_play,Day 2: Dealer's Choice,79,10000,3,30000,2,False,-20000,-133.333,150,32,13,38,28,48,120,19,5,16,0,0,11091,-36176,21.3,8.7,1.36,12.7,26.3

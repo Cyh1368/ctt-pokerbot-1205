@@ -1,0 +1,107 @@
+hand_id,seat,cards,hand_name
+14146,1,8d 8s,Straight
+14146,4,Ah 2h,Pair
+14172,3,Jc 8h,Pair
+14172,4,Ac Kc,Pair
+14310,2,Td 4h 5s 7c,Pair
+14310,5,3h 6c 8s 4s,Full House
+14412,1,Jh Ah,Two Pair
+14412,5,Ks Ts,Three of a Kind
+14433,2,Kc Td,Pair
+14433,5,9h Ac,Pair
+14469,3,Kh Ah,Two Pair
+14469,4,Js Jd,Two Pair
+14513,1,Ts 8d,Straight
+14513,5,Kc 5d,Straight
+14596,1,Kh Kc,Two Pair
+14596,2,Ks Jh,Two Pair
+14832,3,5d 5s 6c 7s,Pair
+14832,5,8h Kh Td Qs,Pair
+14954,2,Ks Tc,Pair
+14954,5,Ac 9h,Straight
+14965,1,Tc Kc,Pair
+14965,5,Ad 7s,Two Pair
+14973,2,9d Ac,Pair
+14973,5,9c Kc,Pair
+14984,0,5s Ks 9h 7d,Two Pair
+14984,5,2c 4c Ac 3s,Full House
+15017,3,5d Qs 5c Qh,Four of a Kind
+15017,4,Kd Ac 5s 3c,Two Pair
+15052,3,8s Qh Js 7h,Two Pair
+15052,4,Ks Jc Kc Ah,Two Pair
+15085,0,6h Ks 9s As,Two Pair
+15085,3,8h Kh Js Qd,Full House
+15115,0,As 3c Kc Kh,Two Pair
+15115,1,8d Ac Ks 7d,Pair
+15175,3,9d 6c Qd Th,Two Pair
+15175,5,9s As Jc 8c,Flush
+15257,0,Qh 8s,High Card
+15257,3,Ah Ac,Pair
+15350,3,Ad 8s,Pair
+15350,5,Jd Kc,Pair
+15378,4,Qc 7h 4d 8h,Pair
+15378,5,6c Ah Jd Qd,Pair
+15410,4,Js Jh 9s 4s,Two Pair
+15410,5,9c Ts 7h Jd,Two Pair
+15505,3,Ts Qd 3d 5d,Straight
+15505,5,5h 6s Tc Qc,Straight
+15534,3,4c 6s 2h Kh,Pair
+15534,5,Td 5d Th 7h,Pair
+15637,2,5h 6d Qs Ts,Pair
+15637,5,Kc 8d 9h Jh,Two Pair
+15706,4,3h Ac 9h Kd,Pair
+15706,5,Tc 5c Th Jc,Pair
+15769,1,6s 8s 3h Jc,Two Pair
+15769,4,Th Ts As Ks,Two Pair
+15855,3,Qc 5d 7c Ah,Two Pair
+15855,5,Qd 3d 7h 5c,Two Pair
+15888,4,Js 9h Th 7h,Pair
+15888,5,Ad Qd As 2d,Two Pair
+15892,3,Qh 4c As Kc,Pair
+15892,4,Ts 7h 5c 6h,Two Pair
+15892,5,9d 9s 9h Js,Two Pair
+15897,2,4c Ad 4d 9s,Straight
+15897,5,5h 7h Js As,Straight
+15898,2,Ts Jd 5s 2h,Pair
+15898,3,9s Kd 2s 4d,Two Pair
+16066,2,As Ah,Two Pair
+16066,3,Qh 6c,Full House
+16111,0,Kc Kh,Two Pair
+16111,1,Js Jd,Two Pair
+16151,2,5h Ad,Pair
+16151,4,Th Jd,Pair
+16223,1,Jh Js,Pair
+16223,4,Td Ah,Pair
+16266,0,Qc Kd,Pair
+16266,2,Jd Td,Pair
+16266,3,Kh Kc,Two Pair
+16393,0,Qh Jc,Pair
+16393,1,6d Tc,Two Pair
+16393,5,Kh 7s,Pair
+16423,1,Kc Ad,High Card
+16423,4,Ac 8h,Pair
+16447,3,Jh 5c,Two Pair
+16447,5,7s 8d,Three of a Kind
+16470,2,As 4s,Two Pair
+16470,4,9s Kc,Pair
+16525,0,Qh Js,Pair
+16525,2,8c Ad,Two Pair
+16596,3,6d Qh,Two Pair
+16596,4,8s Js,Flush
+16631,1,9s 9d,Two Pair
+16631,2,9h 9c,Two Pair
+16683,2,Ah 3h Qh 2s,Pair
+16683,5,Jc 4s 9h Jh,Pair
+16713,0,Ts 9d 9c Qd,Three of a Kind
+16713,3,Jc Th 6h 6s,Flush
+16742,2,7d Kd 6s 6d,Flush
+16742,5,Th As 5c 9s,Two Pair
+16764,0,8s 8c,Pair
+16764,2,Tc Ac,High Card
+16764,4,Kh Ts,Pair
+16772,2,Ac 9h,Two Pair
+16772,4,Td Ad,Two Pair
+16788,0,7s 6c,Two Pair
+16788,1,Ac 6h,Full House
+16789,0,3h 3c,Two Pair
+16789,2,Qh Qd,Two Pair
