@@ -33,8 +33,17 @@ LIVE_PARAMETERS = {
         "min": 0, "max": 500000, "default": 0,
     },
     "top_three_target": {
+        # Objective for the opt-in top_three / deep_top_three presets only.
         "type": "integer", "label": "Net chips needed from hand start to reach a top-three mark",
         "min": 0, "max": 500000, "default": 22350,
+    },
+    "top_six_target": {
+        # Deployed prize objective (research-proposal-8): a manual projected
+        # top-six cutoff gap, replacing the fixed +22,350 inherited from the
+        # top-three objective. Placeholder pending full-field calibration; the
+        # proposal starts synthetic cutoff checks at +10k/+25k/+50k/+100k.
+        "type": "integer", "label": "Projected top-six cutoff gap (net chips from hand start)",
+        "min": 0, "max": 500000, "default": 10000,
     },
     "hands_remaining": {
         "type": "choice", "options": ["many", "some", "few"], "default": "few",
@@ -413,7 +422,7 @@ def variant_start_score(holding, short):
     return max(pair_score(pair) for pair in combinations(holding, 2))
 
 
-def variant_equity(state, heroes, dead=(), conditioned=False, stack_in=None):
+def variant_equity(state, heroes, dead=(), conditioned=False, stack_in=None, call_ratio=0.0):
     """Estimate each candidate's pot share on the same deals."""
     variant = state.variant
     short = variant == "short_deck"
@@ -431,6 +440,11 @@ def variant_equity(state, heroes, dead=(), conditioned=False, stack_in=None):
     # on a black first river. It is an unseen burn in those trials.
     extra = variant == "red_river" and (missing > 0 or len(board) == 5 and is_red(board[4]))
     rng = Random(variant + ":" + "".join((*state.hole, *state.board)))
+    # Price a deep overbet against the strong range that would call it: bias each
+    # continuing opponent toward the best of several hands on the current board
+    # (research-proposal-8 Day 2 hand 16525).
+    tighten = call_ratio >= 1.5 and bool(board)
+    call_draws = min(6, 1 + round(log2(call_ratio))) if tighten else 1
     trials = (112 if conditioned else 176) if omaha else (224 if conditioned else 352)
     totals = [0.0] * len(heroes)
     preflop, postflop = Counter(), {}
@@ -472,6 +486,11 @@ def variant_equity(state, heroes, dead=(), conditioned=False, stack_in=None):
                 weight = 1 / (1 + 0.10 * prior * weak + 0.5 * pressure * miss)
                 if weight == 1 or rng.random() <= weight or attempt == 2:
                     break
+            if tighten:
+                holding = max((holding, *(tuple(rng.sample(remaining, hole_count))
+                                          for _ in range(call_draws - 1))),
+                              key=lambda cards: value(pineapple_keep(cards, board) if pineapple else cards, board))
+                kept = pineapple_keep(holding, flop) if pineapple else holding
             for card in holding:
                 remaining.remove(card)
             opponents.append(value(kept, full_board))
@@ -531,8 +550,15 @@ def reference_preflop(state, count, own_bet, call_cost, trace=None):
     return Fold()
 
 
-def conditioned_equity(state, stack_in=None):
-    """Sample disjoint opponent holdings using public action and board weights."""
+def conditioned_equity(state, stack_in=None, call_ratio=0.0):
+    """Sample disjoint opponent holdings using public action and board weights.
+
+    ``call_ratio`` (raise-to / pot) models how a caller selects hands against a
+    large wager: when pricing a deep overbet postflop, the opponents who
+    actually continue hold hands that connect with the board, so hero's equity
+    against the *calling* range is far below equity against the wide field
+    (research-proposal-8 Day 2 hand 16525).
+    """
     active = [i for i, p in enumerate(state.players) if i != state.me
               and field(p, "team_id") is not None and not field(p, "folded", False)]
     pressure = defaultdict(lambda: [0, 0])
@@ -572,6 +598,10 @@ def conditioned_equity(state, stack_in=None):
     deck = sorted(set(DECK).difference(state.hole, state.board))
     rng = Random("".join((*state.hole, *state.board)))
     missing = 5 - len(state.board)
+    # Price a deep overbet against the strong range that would call it: bias each
+    # continuing opponent toward the best of several hands on the current board.
+    tighten = call_ratio >= 1.5 and bool(state.board)
+    call_draws = min(6, 1 + round(log2(call_ratio))) if tighten else 1
     share = 0
     for _ in range(64):
         remaining = deck.copy()
@@ -598,6 +628,10 @@ def conditioned_equity(state, stack_in=None):
                 weight = 1 / (1 + 0.10 * preflop * max(0, 14 - start) + 0.45 * penalty)
                 if rng.random() <= weight or attempt == 4:
                     break
+            if tighten:
+                partial = tuple(state.board)
+                cards = max((cards, *(rng.sample(remaining, 2) for _ in range(call_draws - 1))),
+                            key=lambda hand: rank_hand((*partial, *hand)))
             holdings.append(cards)
             for card in cards:
                 remaining.remove(card)
@@ -657,15 +691,18 @@ class MyBot(Bot):
         self.discarded = (state.hole[index],)
         return Discard(state.hole[index])
 
-    def strength(self, state, *, conditioned=False, stack_in=None, iterations=500):
+    def strength(self, state, *, conditioned=False, stack_in=None, call_ratio=0.0, iterations=500):
         if getattr(state, "variant", "nlhe") == "nlhe":
             if conditioned:
-                return conditioned_equity(state, stack_in=stack_in) if stack_in else conditioned_equity(state)
+                extra = {"call_ratio": call_ratio} if call_ratio else {}
+                if stack_in:
+                    return conditioned_equity(state, stack_in=stack_in, **extra)
+                return conditioned_equity(state, **extra)
             return equity(state.hole, state.board, len(state.active_opponents), state.variant, iterations=iterations)
-        key = (conditioned, stack_in)
+        key = (conditioned, stack_in, call_ratio)
         if key not in self.variant_strengths:
             self.variant_strengths[key] = variant_equity(
-                state, [state.hole], self.discarded, conditioned, stack_in,
+                state, [state.hole], self.discarded, conditioned, stack_in, call_ratio,
             )[0]
         return self.variant_strengths[key]
 
@@ -681,9 +718,7 @@ class MyBot(Bot):
         self.log_mode = logging
         self.log_seat = state.me
         try:
-            if getattr(state, "variant", "nlhe") == "crazy_pineapple":
-                action, policy = (Check() if state.can_check else Fold()), "pineapple_fold"
-            elif settings.get("strategy", LIVE_PARAMETERS["strategy"]["default"]) == "threshold":
+            if settings.get("strategy", LIVE_PARAMETERS["strategy"]["default"]) == "threshold":
                 action, policy = self.threshold_action(state, settings), "threshold"
             else:
                 action = self.river_action(state, mode, settings) if mode != "off" else None
@@ -697,6 +732,12 @@ class MyBot(Bot):
                     if settings.get("selective_steal"):
                         action = self.steal_action(state, action)
                 shove_mode = settings.get("shove_policy", LIVE_PARAMETERS["shove_policy"]["default"])
+                if getattr(state, "variant", "nlhe") == "crazy_pineapple":
+                    # Day 2 (research-proposal-8): Crazy Pineapple runs ordinary
+                    # value betting with the prize/setup overlay disabled. The
+                    # temporary check/fold emergency brake is removed; discards
+                    # and the matched-risk guard below still apply.
+                    shove_mode = "off"
                 if shove_mode == "prize_chase":
                     prize_action = self.prize_chase_action(state, action, settings)
                     if prize_action is not None:
@@ -943,7 +984,11 @@ class MyBot(Bot):
                        or hero_after >= biggest)
         if downside < cap and (not is_stack_in or downside < 25 * blind):
             return action
-        strength = self.strength(state, conditioned=True, stack_in="raise")
+        # Price a deep raise against the range that would actually call it: a
+        # large overbet is only continued by strong hands, so require stronger
+        # evidence of called value before permitting it (research-proposal-8).
+        ratio = raise_to / max(1, state.pot)
+        strength = self.strength(state, conditioned=True, stack_in="raise", call_ratio=ratio)
         bar = DEEP_GUARD_STRONG_VALUE if downside >= DEEP_GUARD_STRONG_BB * blind else DEEP_GUARD_VALUE
         if self.log_detail is not None:
             self.log_detail.update(guard="raise", depth_bb=round(downside / blind, 1),
@@ -969,7 +1014,11 @@ class MyBot(Bot):
         return Check() if state.can_check else Fold()
 
     def prize_chase_action(self, state, action, settings):
-        target = settings.get("top_three_target", LIVE_PARAMETERS["top_three_target"]["default"])
+        # Deployed objective is a projected top-six cutoff gap, not the fixed
+        # +22,350 inherited from the top-three objective (research-proposal-8).
+        target = settings.get("top_six_target", LIVE_PARAMETERS["top_six_target"]["default"])
+        if not target:
+            target = settings.get("top_three_target", LIVE_PARAMETERS["top_three_target"]["default"])
         if not target or self.pending_steal is not None:
             return None
         opponents = [i for i, p in enumerate(state.players) if i != state.me
@@ -1009,11 +1058,20 @@ class MyBot(Bot):
                 return None
         called_strength = max(0.0, strength - 0.08)
         team = field(opponent, "team_id")
+        # When hero plays the board every call is a chop; no hand can beat it.
+        guaranteed_chop = (getattr(state, "variant", "nlhe") == "nlhe" and final_street(state)
+                           and len(state.board) >= 5
+                           and rank_hand(state.board) == rank_hand((*state.hole, *state.board)))
 
         def outcomes(add, fold, equity_share):
             win, lose, fold_net, _, _ = self._commit_net(state, seat, add)
             # An opponent shove can exceed our stack. That excess is refunded.
             win -= max(0, opp_bet - own_bet - add)
+            if guaranteed_chop:
+                # A call splits the pot. Price the actual chop net instead of a
+                # coin flip that invents a full-pot win the board makes impossible
+                # (research-proposal-8 royal-flush chop fixture).
+                return ((fold_net, fold), ((win + lose) / 2, 1 - fold))
             return ((fold_net, fold), (win, (1 - fold) * equity_share),
                     (lose, (1 - fold) * (1 - equity_share)))
 

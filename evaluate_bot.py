@@ -445,6 +445,64 @@ class RiverTests(unittest.TestCase):
         # Guard off reproduces the raw policy exactly.
         self.assertIsInstance(bot.MyBot().get_action(self._jam_call(["9s", "2h"], dict(raw, matched_risk_guard=False))), bot.Call)
 
+    def _turn_overbet(self, hole):
+        # Day 2 hand 16525 pattern: hero to act after a check on the turn with a
+        # huge (about 39x pot) legal stack-in available.
+        return types.SimpleNamespace(
+            street="turn", me=0, button=1, big_blind=100, variant="nlhe", rules={},
+            hole=list(hole), board=["Jh", "8d", "2c", "As"], my_stack=38776,
+            can_raise=True, can_check=True, to_call=0, current_bet=0, pot=1000,
+            min_raise_to=1000, max_raise_to=39776, legal=["check", "call", "raise"],
+            history=[{"street": "turn", "seat": 1, "action": "check"}],
+            players=[{"team_id": "hero", "stack": 38776, "bet": 0, "committed": 1250, "folded": False, "all_in": False},
+                     {"team_id": "v", "stack": 38776, "bet": 0, "committed": 1250, "folded": False, "all_in": False}],
+            active_opponents=[1],
+            parameters={"bot_logging": "off", "matched_risk_guard": True, "shove_policy": "off",
+                        "speculative_risk_bb": 100, "speculative_stack_fraction": 1.0},
+        )
+
+    def test_deep_overbet_priced_against_the_calling_range(self):
+        # research-proposal-8: a deep overbet is priced against the strong range
+        # that would call it, not the wide field. A mere second pair (equity high
+        # vs the field, low vs callers) is downgraded; two pair or better is kept.
+        player = bot.MyBot()
+        second_pair = self._turn_overbet(["Qh", "Js"])
+        # Raw field equity would clear the old bar; the calling-range equity does not.
+        self.assertGreater(player.strength(second_pair, conditioned=True, stack_in="raise"), 0.50)
+        self.assertLess(player.strength(second_pair, conditioned=True, stack_in="raise",
+                                        call_ratio=second_pair.max_raise_to / second_pair.pot), 0.50)
+        self.assertNotIsInstance(player.matched_risk_guard(second_pair, bot.AllIn(), second_pair.parameters),
+                                 bot.AllIn)
+        # A set of jacks beats the calling range and is preserved as a stack-in.
+        set_jacks = self._turn_overbet(["Jd", "Jc"])
+        self.assertIsInstance(player.matched_risk_guard(set_jacks, bot.AllIn(), set_jacks.parameters), bot.AllIn)
+
+    def _prize_river(self, hole, board):
+        return types.SimpleNamespace(
+            street="river", me=0, button=1, big_blind=100, variant="nlhe", rules={},
+            hole=list(hole), board=list(board), my_stack=9000,
+            can_raise=True, can_check=True, to_call=0, current_bet=0, pot=2000,
+            min_raise_to=1000, max_raise_to=11000, legal=["check", "call", "raise"],
+            history=[{"street": "river", "seat": 1, "action": "check"}],
+            players=[{"team_id": "hero", "stack": 9000, "bet": 1000, "committed": 1000, "folded": False, "all_in": False},
+                     {"team_id": "v", "stack": 9000, "bet": 1000, "committed": 1000, "folded": False, "all_in": False}],
+            active_opponents=[1],
+            parameters={"bot_logging": "off", "shove_policy": "prize_chase", "top_six_target": 4000,
+                        "prize_risk": "uncapped", "hands_remaining": "few"},
+        )
+
+    def test_prize_model_does_not_invent_a_chop_win(self):
+        # research-proposal-8 royal-flush fixture: hero plays the board, so a call
+        # always chops for zero net. The model must not credit a called full-pot
+        # win that crosses the target. A genuine set (real outright win) still jams.
+        player = bot.MyBot()
+        player.round_buyin = 10000
+        player.rebuys_available = 0
+        royal = self._prize_river(["2h", "3d"], ["As", "Ks", "Qs", "Js", "Ts"])
+        self.assertIsNone(player.prize_chase_action(royal, bot.Check(), royal.parameters))
+        set_kings = self._prize_river(["Kh", "Kd"], ["9h", "8d", "2c", "5s", "Kc"])
+        self.assertIsInstance(player.prize_chase_action(set_kings, bot.Check(), set_kings.parameters), bot.Raise)
+
 
 class VariantTests(unittest.TestCase):
     def state(self, variant, street, hole, board):
@@ -487,15 +545,39 @@ class VariantTests(unittest.TestCase):
         player.on_hand_start(state)
         self.assertEqual(player.discarded, ())
 
-    def test_pineapple_folds_even_in_threshold_mode(self):
-        player = bot.MyBot()
-        state = types.SimpleNamespace(
-            variant="crazy_pineapple", street="preflop", me=0, can_check=False,
-            parameters={"bot_logging": "off", "strategy": "threshold", "shove_equity": 0},
+    def _pineapple_state(self, variant="crazy_pineapple"):
+        return types.SimpleNamespace(
+            variant=variant, street="flop", me=0, button=1, big_blind=100, rules={},
+            hole=["Ah", "Kh", "Qh"], board=["Jh", "Tc", "2d"], my_stack=200,
+            can_check=True, can_raise=True, to_call=0, current_bet=0, pot=150,
+            min_raise_to=200, max_raise_to=5200, legal=["check", "call", "raise"],
+            hand_number=1, history=[],
+            players=[{"team_id": "hero", "stack": 200, "bet": 0, "committed": 50, "folded": False, "all_in": False},
+                     {"team_id": "v", "stack": 5000, "bet": 100, "committed": 100, "folded": False, "all_in": False}],
+            active_opponents=[types.SimpleNamespace(seat=1)],
+            parameters={"bot_logging": "off", "shove_policy": "prize_chase"},
         )
-        self.assertIsInstance(player.get_action(state), bot.Fold)
-        state.street, state.can_check = "flop", True
-        self.assertIsInstance(player.get_action(state), bot.Check)
+
+    def test_pineapple_bets_with_prize_overlay_off(self):
+        # research-proposal-8: Crazy Pineapple runs ordinary value betting with
+        # the prize/setup overlay disabled. The temporary check/fold emergency
+        # brake is removed; the matched-risk guard still applies.
+        player = bot.MyBot()
+        bet = bot.Raise(300)
+        with (patch.object(player, "baseline", return_value=bet),
+              patch.object(player, "prize_chase_action") as prize,
+              patch.object(player, "deep_pressure") as setup):
+            action = player.get_action(self._pineapple_state())
+            self.assertIs(action, bet)     # ordinary value bet kept, not check/fold
+            prize.assert_not_called()      # prize overlay disabled in Pineapple
+            setup.assert_not_called()      # setup overlay disabled in Pineapple
+        # Control: the same overlay is active outside Pineapple.
+        with (patch.object(player, "baseline", return_value=bet),
+              patch.object(player, "prize_chase_action", return_value=None) as prize,
+              patch.object(player, "deep_pressure", return_value=None) as setup):
+            player.get_action(self._pineapple_state("nlhe"))
+            prize.assert_called_once()     # overlay consulted for NLHE
+            setup.assert_called_once()
 
 
 def synthetic():
